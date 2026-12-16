@@ -3,6 +3,7 @@
 
 #include "kprintf.h"
 #include "thread.h"
+#include "timer.h"
 
 extern void context_switch(uint64_t **old_sp, uint64_t *new_sp);
 extern void thread_trampoline(void);
@@ -118,6 +119,38 @@ void thread_yield(void)
 {
     struct thread *prev = current;
     if (prev == NULL) {
+        return;
+    }
+
+    struct thread *next = find_next_ready();
+    if (next == NULL) {
+        return;
+    }
+
+    prev->state = THREAD_READY;
+    next->state = THREAD_RUNNING;
+    current = next;
+    current_index = index_of(next);
+
+    context_switch(&prev->sp, next->sp);
+}
+
+/*
+ * 定时器抢占调度点，由 irq_dispatch() 在 gic_eoi() 之后调用。
+ *
+ * 100 Hz 下每 25 tick（250 ms）做一次 RR 决策：当前 RUNNING -> READY，按 TCB
+ * 顺序选下一个 READY -> RUNNING。被切出的线程保存的是 IRQ 嵌套上下文；恢复后
+ * 会继续完成 irq_entry 的现场恢复并 eret 回被中断代码。扫描最多 MAX_THREADS
+ * 个 TCB，开销有界；无其他 READY 线程时不切换。
+ */
+void thread_tick(void)
+{
+    struct thread *prev = current;
+
+    if (prev == NULL) {
+        return;
+    }
+    if ((timer_get_ticks() % THREAD_TIMESLICE_TICKS) != 0) {
         return;
     }
 

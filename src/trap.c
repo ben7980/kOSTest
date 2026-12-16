@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include "gic.h"
 #include "kprintf.h"
+#include "thread.h"
 #include "timer.h"
 #include "trap.h"
 
@@ -38,6 +39,10 @@ void irq_dispatch(struct trap_frame *tf)
     }
 
     gic_eoi(intid);
+
+    if (intid == IRQ_TIMER_PHYS) {
+        thread_tick();
+    }
 }
 
 void exception_dispatch(struct trap_frame *tf, uint64_t vector_id)

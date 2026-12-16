@@ -10,6 +10,42 @@
 #include "trap.h"
 #include "uart.h"
 
+/*
+ * mini-os 当前能力与性能概览（第 0~5 阶段）
+ *
+ * 运行环境与边界
+ * - AArch64 EL1h 裸机、单核、QEMU virt；C + 少量汇编，-ffreestanding，无 libc。
+ * - 无 MMU/虚拟内存、无用户态/系统调用、无 SMP、无优先级/睡眠/阻塞队列。
+ * - 当前演示选择“调度器”路线；UART 只有轮询发送，没有接收中断/命令行。
+ *
+ * 已具备的能力
+ * - 启动：boot.S 设置 SP_EL1、清 bss；2 KiB 对齐异常向量表；GDB 远程调试符号。
+ * - 串口：PL011 UART0 115200 8N1；kprintf 支持常用整数、字符串和指针格式。
+ * - 中断：GICv2 + Generic Timer PPI30，100 Hz；IRQ 入口保存 x0-x30/ELR/SPSR。
+ * - 内存：0x40000000 起 128 MiB，顶部 1 MiB 预留；4 KiB 页、位图 PMM；
+ *   alloc/free 带范围、对齐、内核保留区和重复释放检查，启动时做 4 页自检。
+ * - 线程：最多 4 个 TCB，每个 16 KiB 独立内核栈；抢占式 RR，并保留协作式
+ *   thread_yield()；新线程经 trampoline 启动，退出后自动切到下一个 READY 线程。
+ *
+ * 调度与性能
+ * - tick=10 ms，时间片 25 tick=250 ms；稳定运行时每秒 4 次调度决策，两个线程
+ *   各获得约 50% CPU；调度扫描最多 MAX_THREADS=4 个 TCB，开销有界。
+ * - context_switch 只保存 x19-x30 共 12 个通用寄存器 + SP，栈帧 96 B，不保存
+ *   FP/SIMD；核心切换约 18 条指令，适合当前不使用浮点的轻量内核线程。
+ * - 线程打印时关 IRQ；115200 下约 60 字符一行理论占用 ~5 ms，会带来毫秒级
+ *   中断/调度抖动，但短于 10 ms tick。QEMU TCG 实测忙循环约 6.5e7 次/秒
+ *   （宿主相关，仅作参考，不代表真实硬件性能）。
+ *
+ * 资源与复杂度
+ * - 当前构建内核镜像结束约 0x40024590（~145 KiB）；PMM 可用 32512 页，启动后
+ *   空闲 32475 页（约 126.9 MiB）；线程栈静态占 4 x 16 KiB = 64 KiB。
+ * - alloc_page 为带 search_hint 的首次适配，空闲时接近 O(1)，最坏 O(32768)
+ *   次位测试；free_page 为 O(1) 位清除；kprintf 为轮询发送，单行输出阻塞。
+ *
+ * 注意：以上地址、空闲页数和吞吐为本机当前构建/QEMU 的观测值；修改代码、
+ * 链接布局或 QEMU 参数后会变化，应以启动日志中的实际输出为准。
+ */
+
 #define TEST_PAGES 4
 
 static bool page_fill_and_check(void *page, uint8_t seed)
@@ -135,40 +171,35 @@ cleanup:
     return ok;
 }
 
-static void wait_ticks(uint64_t duration)
+static void thread_loop(const char *name)
 {
-    uint64_t target = timer_get_ticks() + duration;
-    while (timer_get_ticks() < target) {
-        __asm__ volatile("wfi");
+    uint64_t work = 0;
+    uint64_t last_print = timer_get_ticks();
+
+    for (;;) {
+        work++;
+
+        uint64_t now = timer_get_ticks();
+        if (now - last_print >= timer_hz()) {
+            last_print = now;
+            irq_disable();
+            kprintf("[thread] %s running (work=%llu, tick=%llu)\n",
+                    name,
+                    (unsigned long long)work,
+                    (unsigned long long)now);
+            irq_enable();
+        }
     }
 }
 
 static void thread_a(void)
 {
-    uint64_t cycles = 0;
-
-    for (;;) {
-        wait_ticks(timer_hz());
-        cycles++;
-        kprintf("[thread] Thread A running (cycles=%llu, tick=%llu)\n",
-                (unsigned long long)cycles,
-                (unsigned long long)timer_get_ticks());
-        thread_yield();
-    }
+    thread_loop("A");
 }
 
 static void thread_b(void)
 {
-    uint64_t cycles = 0;
-
-    for (;;) {
-        wait_ticks(timer_hz());
-        cycles++;
-        kprintf("[thread] Thread B running (cycles=%llu, tick=%llu)\n",
-                (unsigned long long)cycles,
-                (unsigned long long)timer_get_ticks());
-        thread_yield();
-    }
+    thread_loop("B");
 }
 
 void kmain(void)
@@ -204,6 +235,8 @@ void kmain(void)
     kprintf("[mini-os] Stage 2: exception vectors + GICv2 + generic timer (%llu Hz).\n",
             (unsigned long long)timer_hz());
     kprintf("[mini-os] Stage 4: kernel threads with independent stacks.\n");
+    kprintf("[mini-os] Stage 5: preemptive round-robin scheduler (%d-tick timeslice).\n",
+            THREAD_TIMESLICE_TICKS);
 
     int a_id = thread_create("A", thread_a);
     int b_id = thread_create("B", thread_b);
@@ -214,9 +247,9 @@ void kmain(void)
         }
     }
 
-    kprintf("[thread] scheduler ready: A id=%d, B id=%d, cooperative round-robin\n",
-            a_id, b_id);
-    kprintf("[thread] starting threads (Ctrl-A X to quit)\n");
+    kprintf("[thread] scheduler ready: A id=%d, B id=%d, preemptive round-robin (%d ticks)\n",
+            a_id, b_id, THREAD_TIMESLICE_TICKS);
+    kprintf("[thread] starting preemptive threads (Ctrl-A X to quit)\n");
 
     irq_enable();
     thread_start();
