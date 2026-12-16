@@ -17,7 +17,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-"${QEMU}" -machine virt -cpu cortex-a72 -m 128M \
+"${QEMU}" -machine virt,gic-version=2 -cpu cortex-a72 -m 128M \
     -kernel "${KERNEL}" \
     -display none -monitor none \
     -serial file:"${SERIAL_LOG}" \

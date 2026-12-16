@@ -1,6 +1,6 @@
 # mini-os (AArch64)
 
-一个面向 ARM AArch64 的极简裸机操作系统工程。当前已完成第 0~1 阶段：搭建交叉编译工具链与最小工程骨架，将内核编译为可引导 ELF 镜像，在 QEMU `virt` 机器上启动，初始化 PL011 UART 并通过简易 `kprintf` 输出内核日志，支持 GDB 远程调试与单步执行。
+一个面向 ARM AArch64 的极简裸机操作系统工程。当前已完成第 0~2 阶段：搭建交叉编译工具链与最小工程骨架，将内核编译为可引导 ELF 镜像，在 QEMU `virt` 机器上启动，初始化 PL011 UART 并通过简易 `kprintf` 输出内核日志；配置 AArch64 异常向量表、GICv2 与 ARM Generic Timer，支持定时器中断与每秒 tick 计数；支持 GDB 远程调试与单步执行。
 
 ## 1. 目标平台与约定
 
@@ -10,11 +10,13 @@
 | 语言 | C + 少量 GNU 汇编 |
 | 宿主机 | Ubuntu 22.04 x86_64（已在真实环境验证） |
 | 交叉编译器 | `aarch64-linux-gnu-gcc` 11.4.0 |
-| 模拟器 | `qemu-system-aarch64` 6.2.0（`-machine virt -cpu cortex-a72`） |
+| 模拟器 | `qemu-system-aarch64` 6.2.0（`-machine virt,gic-version=2 -cpu cortex-a72`） |
 | 构建系统 | CMake 3.22.1 + Ninja 1.10.1 |
 | 调试器 | `gdb-multiarch` 12.1 |
 | 内核加载地址 | `0x40000000`（QEMU `virt` 内存起始地址） |
 | 串口 | PL011 UART0，物理地址 `0x09000000` |
+| 中断控制器 | GICv2：GICD `0x08000000`，GICC `0x08010000` |
+| 定时器 | ARM Generic Timer 物理定时器（CNTP），PPI 中断号 30，100Hz |
 
 ## 2. 编译环境搭建
 
@@ -59,8 +61,12 @@ ninja --version
 ├── cmake/aarch64-toolchain.cmake   # CMake 交叉编译工具链配置
 ├── linker.ld                       # 链接脚本（加载地址、段布局、64KiB 栈）
 ├── src/
-│   ├── boot.S                      # 启动汇编：屏蔽异常、设置栈、清零 bss、跳转 kmain
-│   ├── kernel.c                    # 内核入口 kmain，打印 Hello OS! 与自检信息后进入 wfi 停机循环
+│   ├── boot.S                      # 启动汇编：屏蔽异常、设置 SP_EL1、清零 bss、跳转 kmain
+│   ├── vectors.S                   # 2KiB 对齐的异常向量表、现场保存/恢复、IRQ 入口
+│   ├── trap.c / trap.h             # VBAR_EL1 初始化、统一 IRQ 分发、异常诊断与停机
+│   ├── gic.c / gic.h               # GICv2 初始化、使能/应答/EOI
+│   ├── timer.c / timer.h           # ARM Generic Timer（CNTP）100Hz 周期中断
+│   ├── kernel.c                    # 内核入口 kmain，初始化并每秒打印一次 tick
 │   ├── kprintf.c                   # 简易 kprintf / ksnprintf 格式化实现
 │   ├── kprintf.h                   # kprintf 接口声明
 │   ├── uart.c                      # PL011 UART 初始化（115200 8N1）与轮询发送实现
@@ -123,7 +129,7 @@ cmake --build build --target run
 
 ```bash
 qemu-system-aarch64 \
-    -machine virt \
+    -machine virt,gic-version=2 \
     -cpu cortex-a72 \
     -m 128M \
     -nographic \
@@ -134,13 +140,23 @@ qemu-system-aarch64 \
 
 ```
 [mini-os] Hello OS!
-[mini-os] Stage 1: PL011 UART initialized, kprintf ready.
-[mini-os] kprintf test: dec=12345 neg=-12345 u=4294967295 hex=deadbeef HEX=CAFEBABE ptr=0x40000000 char=K str=ok pct=%
-[mini-os] width test: [00000abc] [hi      ] [   42] [42   ] [1311768467463790320]
-[mini-os] Kernel halted; attach GDB or press Ctrl-A X to quit.
+[mini-os] Stage 2: exception vectors + GICv2 + generic timer (100 Hz).
+[mini-os] IRQ enabled; printing tick every 1 second (Ctrl-A X to quit).
+[mini-os] tick = 1 (main_loops = 100)
+[mini-os] tick = 2 (main_loops = 200)
+[mini-os] tick = 3 (main_loops = 300)
+...
 ```
 
-输出后内核在 `wfi` 循环中停机。
+定时器每 10ms 触发一次 IRQ，中断处理中重新装载定时器并累加 tick 计数，随后通过 `eret` 返回主循环的 `wfi`；主循环每秒打印一次 `tick = N`，`main_loops` 表示主循环进入 `wfi` 的次数，持续递增可验证中断返回路径正常。
+
+### 5.2 异常向量与定时器中断
+
+- 启动汇编将 `PSTATE.SPSel` 置 1（EL1h），使用 `SP_EL1`，对应向量表 `Current EL with SPx` 槽位。
+- `src/vectors.S` 中的 `vector_table` 按 2KiB 对齐，16 个槽位（每项 0x80 字节）；EL1h 的 IRQ 槽位跳转到 `irq_entry`，其余槽位进入 `unexpected_entry` 并打印 ESR/ELR/FAR 等诊断信息后停机。
+- `irq_entry` 保存 x0~x30、ELR_EL1、SPSR_EL1 到栈上的 `struct trap_frame`，调用 C 层统一分发函数 `irq_dispatch()`，返回后恢复现场并执行 `eret`。
+- GICv2 使能 PPI 30（非安全物理定时器），`gic_ack()` 读取 `GICC_IAR`，处理完成后写 `GICC_EOIR`。
+- 定时器通过 `CNTFRQ_EL0` 获取频率，按 `TIMER_HZ=100` 计算重装值写入 `CNTP_TVAL_EL0`，并置 `CNTP_CTL_EL0.ENABLE=1`；每次中断重装 `CNTP_TVAL_EL0`。
 
 ## 5.1 kprintf 格式支持
 
@@ -172,7 +188,7 @@ cmake --build build --target debug
 
 ```bash
 qemu-system-aarch64 \
-    -machine virt \
+    -machine virt,gic-version=2 \
     -cpu cortex-a72 \
     -m 128M \
     -nographic \
@@ -196,6 +212,8 @@ info registers pc sp cpsr   # 查看关键寄存器
 x/8i $pc                    # 反汇编当前指令附近
 stepi                       # 单步执行一条指令
 break kmain                 # 在 kmain 下断点
+break irq_dispatch          # 在中断分发入口下断点（配合定时器中断）
+break timer_irq_handler     # 在定时器中断处理函数下断点
 continue                    # 继续运行
 layout src                  # 进入 TUI 源码视图（可选）
 detach                      # 脱离目标，内核继续运行
@@ -220,3 +238,5 @@ QEMU 会停在复位入口等待 `gdb-multiarch` 连接 `localhost:1234`。
 - **GDB 连接 `:1234` 失败**：确认 QEMU 启动参数包含 `-s -S`，且端口 1234 未被其他 QEMU 实例占用。
 - **修改链接脚本后未重新链接**：`kernel.elf` 已将 `linker.ld` 声明为 `LINK_DEPENDS`，`cmake --build build` 会自动触发重新链接。
 - **QEMU 窗口无输出**：确认使用 `-nographic`（或 `-serial stdio`）并加载的是 ELF 镜像 `build/kernel.elf`。
+- **没有打印 `tick`**：确认 QEMU 参数包含 `-machine virt,gic-version=2`（当前 GIC 驱动针对 GICv2），并检查 `VBAR_EL1` 指向的 `vector_table` 是否 2KiB 对齐。
+- **出现 `UNEXPECTED EXCEPTION`**：日志会打印 vector 编号、`ESR_EL1`、`ELR_EL1`、`FAR_EL1`、`SPSR_EL1` 以及 x0~x3，可结合 `aarch64-linux-gnu-objdump -d build/kernel.elf` 定位 faulting 指令。

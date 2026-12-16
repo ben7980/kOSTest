@@ -21,9 +21,13 @@ set(LINKER_SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/linker.ld)
 
 add_executable(kernel.elf
     src/boot.S
+    src/vectors.S
     src/kernel.c
     src/kprintf.c
     src/uart.c
+    src/gic.c
+    src/timer.c
+    src/trap.c
 )
 
 target_include_directories(kernel.elf PRIVATE src)
@@ -57,7 +61,7 @@ add_custom_command(TARGET kernel.elf POST_BUILD
 )
 
 set(QEMU_COMMON
-    -machine virt
+    -machine virt,gic-version=2
     -cpu cortex-a72
     -m 128M
     -kernel $<TARGET_FILE:kernel.elf>)

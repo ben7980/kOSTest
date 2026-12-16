@@ -6,7 +6,8 @@ _start:
     /* 屏蔽所有异常（DAIF: Debug, SError, IRQ, FIQ） */
     msr daifset, #0xf
 
-    /* 设置内核栈 */
+    /* 使用 SP_EL1（EL1h），与向量表 Current EL with SPx 槽位对应 */
+    msr spsel, #1
     ldr x0, =__stack_top
     mov sp, x0
 
