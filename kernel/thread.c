@@ -1,12 +1,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "kprintf.h"
-#include "thread.h"
-#include "timer.h"
-
-extern void context_switch(uint64_t **old_sp, uint64_t *new_sp);
-extern void thread_trampoline(void);
+#include "arch/context.h"
+#include "arch/cpu.h"
+#include "bsp/timer.h"
+#include "kernel/kprintf.h"
+#include "kernel/thread.h"
 
 static struct thread threads[MAX_THREADS] __attribute__((aligned(16)));
 static struct thread *current;
@@ -100,7 +99,7 @@ void thread_start(void)
     if (next == NULL) {
         kprintf("[thread] no runnable thread\n");
         for (;;) {
-            __asm__ volatile("wfi");
+            arch_wfi();
         }
     }
 
@@ -111,7 +110,7 @@ void thread_start(void)
     context_switch(&bootstrap_sp, next->sp);
 
     for (;;) {
-        __asm__ volatile("wfi");
+        arch_wfi();
     }
 }
 
@@ -179,7 +178,7 @@ void thread_exit(void)
     struct thread *next = find_next_ready();
     if (next == NULL) {
         for (;;) {
-            __asm__ volatile("wfi");
+            arch_wfi();
         }
     }
 
@@ -192,7 +191,7 @@ void thread_exit(void)
     }
 
     for (;;) {
-        __asm__ volatile("wfi");
+        arch_wfi();
     }
 }
 

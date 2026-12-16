@@ -1,27 +1,12 @@
 #include <stdint.h>
-#include "gic.h"
-#include "kprintf.h"
-#include "thread.h"
-#include "timer.h"
-#include "trap.h"
 
-extern char vector_table[];
-
-void vectors_init(void)
-{
-    uint64_t vbar = (uint64_t)vector_table;
-    __asm__ volatile("msr vbar_el1, %0\n\tisb" :: "r"(vbar) : "memory");
-}
-
-void irq_enable(void)
-{
-    __asm__ volatile("msr daifclr, #2\n\tisb" ::: "memory");
-}
-
-void irq_disable(void)
-{
-    __asm__ volatile("msr daifset, #2\n\tisb" ::: "memory");
-}
+#include "arch/cpu.h"
+#include "arch/trap.h"
+#include "bsp/gic.h"
+#include "bsp/timer.h"
+#include "kernel/kprintf.h"
+#include "kernel/thread.h"
+#include "kernel/trap.h"
 
 void irq_dispatch(struct trap_frame *tf)
 {
@@ -48,11 +33,8 @@ void irq_dispatch(struct trap_frame *tf)
 void exception_dispatch(struct trap_frame *tf, uint64_t vector_id)
 {
     static const char *const kinds[4] = { "sync", "irq", "fiq", "serror" };
-    uint64_t esr;
-    uint64_t far;
-
-    __asm__ volatile("mrs %0, esr_el1" : "=r"(esr));
-    __asm__ volatile("mrs %0, far_el1" : "=r"(far));
+    uint64_t esr = arch_read_esr_el1();
+    uint64_t far = arch_read_far_el1();
 
     kprintf("\n[mini-os] UNEXPECTED EXCEPTION vector=%llu type=%s\n",
             (unsigned long long)vector_id, kinds[vector_id & 3U]);
@@ -67,6 +49,6 @@ void exception_dispatch(struct trap_frame *tf, uint64_t vector_id)
     kprintf("[mini-os] System halted.\n");
 
     for (;;) {
-        __asm__ volatile("wfi");
+        arch_wfi();
     }
 }

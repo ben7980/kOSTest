@@ -2,16 +2,16 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "pmm.h"
+#include "bsp/board.h"
+#include "kernel/pmm.h"
 
 extern char __kernel_start[];
 extern char __kernel_end[];
 
-/* QEMU virt：RAM 起始 0x40000000，CMake 中以 -m 128M 启动 */
-#define PHYS_RAM_START      0x40000000UL
-#define PHYS_RAM_SIZE       (128UL * 1024UL * 1024UL)
-#define PHYS_RAM_END        (PHYS_RAM_START + PHYS_RAM_SIZE)
-#define PMM_RESERVED_TOP    (1UL * 1024UL * 1024UL)
+#define PHYS_RAM_START      BOARD_RAM_START
+#define PHYS_RAM_SIZE       BOARD_RAM_SIZE
+#define PHYS_RAM_END        BOARD_RAM_END
+#define PMM_RESERVED_TOP    BOARD_RAM_RESERVED_TOP
 
 #define MAX_PAGES           (PHYS_RAM_SIZE / PAGE_SIZE)
 #define BITMAP_WORDS        (MAX_PAGES / 64UL)

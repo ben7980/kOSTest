@@ -1,5 +1,7 @@
 #include <stdint.h>
-#include "uart.h"
+
+#include "bsp/board.h"
+#include "bsp/uart.h"
 
 /*
  * QEMU virt 机器上的 PL011 UART0
@@ -7,14 +9,13 @@
  *   BRD = 24,000,000 / (16 * 115200) = 13.0208
  *   IBRD = 13, FBRD = round(0.0208 * 64) = 1
  */
-#define UART0_BASE      0x09000000UL
-#define UART_DR         (*(volatile uint32_t *)(UART0_BASE + 0x000))
-#define UART_FR         (*(volatile uint32_t *)(UART0_BASE + 0x018))
-#define UART_IBRD       (*(volatile uint32_t *)(UART0_BASE + 0x024))
-#define UART_FBRD       (*(volatile uint32_t *)(UART0_BASE + 0x028))
-#define UART_LCR_H      (*(volatile uint32_t *)(UART0_BASE + 0x02C))
-#define UART_CR         (*(volatile uint32_t *)(UART0_BASE + 0x030))
-#define UART_ICR        (*(volatile uint32_t *)(UART0_BASE + 0x044))
+#define UART_DR         (*(volatile uint32_t *)(BOARD_UART0_BASE + 0x000))
+#define UART_FR         (*(volatile uint32_t *)(BOARD_UART0_BASE + 0x018))
+#define UART_IBRD       (*(volatile uint32_t *)(BOARD_UART0_BASE + 0x024))
+#define UART_FBRD       (*(volatile uint32_t *)(BOARD_UART0_BASE + 0x028))
+#define UART_LCR_H      (*(volatile uint32_t *)(BOARD_UART0_BASE + 0x02C))
+#define UART_CR         (*(volatile uint32_t *)(BOARD_UART0_BASE + 0x030))
+#define UART_ICR        (*(volatile uint32_t *)(BOARD_UART0_BASE + 0x044))
 
 #define UART_FR_BUSY    (1U << 3)
 #define UART_FR_TXFF    (1U << 5)

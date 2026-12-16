@@ -1,5 +1,7 @@
 #include <stdint.h>
-#include "timer.h"
+
+#include "arch/barrier.h"
+#include "bsp/timer.h"
 
 static uint64_t tick_interval;
 static volatile uint64_t ticks;
@@ -37,7 +39,7 @@ void timer_init(void)
     write_cntp_tval(tick_interval);
     /* ENABLE=1, IMASK=0 */
     write_cntp_ctl(1);
-    __asm__ volatile("isb" ::: "memory");
+    arch_isb();
 }
 
 uint64_t timer_get_ticks(void)

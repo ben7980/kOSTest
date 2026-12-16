@@ -1,5 +1,5 @@
-#ifndef MINI_OS_PMM_H
-#define MINI_OS_PMM_H
+#ifndef MINI_OS_KERNEL_PMM_H
+#define MINI_OS_KERNEL_PMM_H
 
 #include <stdint.h>
 

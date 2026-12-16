@@ -1,5 +1,5 @@
-#ifndef MINI_OS_GIC_H
-#define MINI_OS_GIC_H
+#ifndef MINI_OS_BSP_GIC_H
+#define MINI_OS_BSP_GIC_H
 
 #include <stdint.h>
 

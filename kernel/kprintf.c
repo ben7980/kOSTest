@@ -2,8 +2,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "kprintf.h"
-#include "uart.h"
+#include "bsp/uart.h"
+#include "kernel/kprintf.h"
 
 /*
  * 极简 kprintf/ksnprintf 实现。

@@ -1,5 +1,5 @@
-#ifndef MINI_OS_TIMER_H
-#define MINI_OS_TIMER_H
+#ifndef MINI_OS_BSP_TIMER_H
+#define MINI_OS_BSP_TIMER_H
 
 #include <stdint.h>
 

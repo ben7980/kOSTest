@@ -1,5 +1,5 @@
-#ifndef MINI_OS_THREAD_H
-#define MINI_OS_THREAD_H
+#ifndef MINI_OS_KERNEL_THREAD_H
+#define MINI_OS_KERNEL_THREAD_H
 
 #include <stdint.h>
 

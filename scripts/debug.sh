@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
-# 启动 QEMU（-s -S）并用 gdb-multiarch 连接，断点停在 kmain
+# 启动 QEMU（-s -S）并用 GDB 连接，断点停在 kmain
 set -euo pipefail
 
-KERNEL=${1:?usage: debug.sh <kernel.elf> [qemu] [gdb]}
-QEMU=${2:-qemu-system-aarch64}
-GDB=${3:-gdb-multiarch}
+KERNEL=${1:?usage: debug.sh <kernel.elf> <qemu> <gdb> <machine> <cpu> <memory> <arch>}
+QEMU=${2:?missing QEMU executable}
+GDB=${3:?missing GDB executable}
+QEMU_MACHINE=${4:?missing QEMU machine}
+QEMU_CPU=${5:?missing QEMU CPU}
+QEMU_MEMORY=${6:?missing QEMU memory size}
+GDB_ARCH=${7:?missing GDB architecture}
 SRC_DIR=$(cd "$(dirname "$0")/.." && pwd)
 SERIAL_LOG="$(dirname "$KERNEL")/serial.log"
 
@@ -17,7 +21,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-"${QEMU}" -machine virt,gic-version=2 -cpu cortex-a72 -m 128M \
+"${QEMU}" -machine "${QEMU_MACHINE}" -cpu "${QEMU_CPU}" -m "${QEMU_MEMORY}" \
     -kernel "${KERNEL}" \
     -display none -monitor none \
     -serial file:"${SERIAL_LOG}" \
@@ -33,4 +37,6 @@ for _ in $(seq 1 50); do
     sleep 0.1
 done
 
-"${GDB}" -q "${KERNEL}" -x "${SRC_DIR}/scripts/debug.gdb"
+"${GDB}" -q "${KERNEL}" \
+    -ex "set architecture ${GDB_ARCH}" \
+    -x "${SRC_DIR}/scripts/debug.gdb"

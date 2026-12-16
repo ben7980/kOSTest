@@ -1,6 +1,6 @@
 # mini-os (AArch64)
 
-一个面向 ARM AArch64 的极简裸机操作系统工程。当前已完成第 0~5 阶段：搭建交叉编译工具链与最小工程骨架，将内核编译为可引导 ELF 镜像，在 QEMU `virt` 机器上启动，初始化 PL011 UART 并通过简易 `kprintf` 输出内核日志；配置 AArch64 异常向量表、GICv2 与 ARM Generic Timer，支持定时器中断与每秒 tick 计数；结合链接脚本内核边界实现基于位图的 4KiB 物理页分配器；定义线程控制块与独立内核栈，通过汇编级上下文切换实现内核线程，并由定时器中断驱动抢占式轮转调度；支持 GDB 远程调试与单步执行。
+一个面向 ARM AArch64 的极简裸机操作系统工程。当前已完成第 0~5 阶段：搭建交叉编译工具链与最小工程骨架，将内核编译为可引导 ELF 镜像，在 QEMU `virt` 机器上启动，初始化 PL011 UART 并通过简易 `kprintf` 输出内核日志；配置 AArch64 异常向量表、GICv2 与 ARM Generic Timer，支持定时器中断与每秒 tick 计数；结合链接脚本内核边界实现基于位图的 4KiB 物理页分配器；定义线程控制块与独立内核栈，通过汇编级上下文切换实现内核线程，并由定时器中断驱动抢占式轮转调度；支持 GDB 远程调试与单步执行。第 6 阶段完成工程分层：`arch/aarch64`、`bsp/qemu_virt`、`kernel` 三层隔离，并通过 CMake 的 `-DARCH` / `-DBOARD` 选择目标架构与板级支持包。
 
 ## 1. 目标平台与约定
 
@@ -59,43 +59,71 @@ ninja --version
 
 ```
 .
-├── CMakeLists.txt                  # 构建、运行、调试目标定义
-├── cmake/aarch64-toolchain.cmake   # CMake 交叉编译工具链配置
-├── linker.ld                       # 链接脚本（加载地址、段布局、64KiB 栈）
-├── src/
+├── CMakeLists.txt                  # ARCH/BOARD 选择、构建、运行、调试目标
+├── cmake/aarch64-toolchain.cmake   # AArch64 交叉编译工具链配置
+├── arch/aarch64/
+│   ├── arch.cmake                  # 架构源文件、头文件、编译选项、QEMU/GDB 程序
 │   ├── boot.S                      # 启动汇编：屏蔽异常、设置 SP_EL1、清零 bss、跳转 kmain
-│   ├── vectors.S                   # 2KiB 对齐的异常向量表、现场保存/恢复、IRQ 入口
+│   ├── vectors.S                   # 2KiB 对齐异常向量表、现场保存/恢复、IRQ 入口
 │   ├── context.S                   # 汇编级上下文切换：保存/恢复 x19~x30 与 SP
-│   ├── trap.c / trap.h             # VBAR_EL1 初始化、统一 IRQ 分发、异常诊断与停机
-│   ├── gic.c / gic.h               # GICv2 初始化、使能/应答/EOI
-│   ├── timer.c / timer.h           # ARM Generic Timer（CNTP）100Hz 周期中断
-│   ├── pmm.c / pmm.h               # 位图物理页分配器：alloc_page/free_page
-│   ├── thread.c / thread.h         # TCB、独立内核栈、创建/启动/抢占调度/tick/退出
-│   ├── kernel.c                    # 内核入口 kmain，初始化、页分配自检并启动线程
-│   ├── kprintf.c                   # 简易 kprintf / ksnprintf 格式化实现
-│   ├── kprintf.h                   # kprintf 接口声明
-│   ├── uart.c                      # PL011 UART 初始化（115200 8N1）与轮询发送实现
-│   └── uart.h                      # UART 接口声明
+│   ├── trap.c                      # VBAR_EL1 初始化、ESR/FAR 读取
+│   └── include/arch/
+│       ├── barrier.h               # DSB/ISB 内存屏障封装
+│       ├── cpu.h                   # WFI 等 CPU 操作封装
+│       ├── irq.h                   # 开关中断封装
+│       ├── context.h               # context_switch/thread_trampoline 声明
+│       └── trap.h                  # struct trap_frame 与异常寄存器接口
+├── bsp/qemu_virt/
+│   ├── board.cmake                 # 板级源文件、链接脚本、QEMU machine/cpu/memory
+│   ├── board.c                     # 板级初始化：UART -> GIC -> Timer
+│   ├── uart.c                      # PL011 UART 初始化（115200 8N1）与轮询发送
+│   ├── gic.c                       # GICv2 初始化、使能/应答/EOI
+│   ├── timer.c                     # ARM Generic Timer（CNTP）100Hz 周期中断
+│   ├── linker.ld                   # QEMU virt 链接脚本（加载地址、段布局、64KiB 栈）
+│   └── include/bsp/
+│       ├── board.h                 # RAM/UART/GIC 基址与 board_init()
+│       ├── uart.h                  # UART 接口声明
+│       ├── gic.h                   # GIC 接口声明
+│       └── timer.h                 # 定时器接口声明
+├── kernel/
+│   ├── kernel.cmake                # 内核源文件与头文件目录
+│   ├── kernel.c                    # kmain、页分配自检、线程创建与启动
+│   ├── kprintf.c                   # kprintf / ksnprintf
+│   ├── pmm.c                       # 位图物理页分配器：alloc_page/free_page
+│   ├── thread.c                    # TCB、独立内核栈、创建/启动/抢占调度/tick/退出
+│   ├── trap.c                      # 统一 IRQ 分发、异常诊断与停机
+│   └── include/kernel/
+│       ├── kprintf.h               # 日志接口声明
+│       ├── pmm.h                   # 物理页分配器接口
+│       ├── thread.h                # 线程/调度器接口
+│       └── trap.h                  # 通用 trap 接口
 └── scripts/
-    ├── debug.sh                    # 自动启动 QEMU(-s -S) 并调用 gdb-multiarch
+    ├── debug.sh                    # 自动启动 QEMU(-s -S) 并调用 GDB
     └── debug.gdb                   # GDB 初始化脚本：连接 :1234 并在 kmain 下断点
 ```
+
+### 3.1 分层约定
+
+- `arch/<arch>/`：只放与 CPU 架构相关的内容，包括启动汇编、异常向量、上下文切换、中断开关和内存屏障封装。
+- `bsp/<board>/`：只放与具体板卡相关的内容，包括链接脚本、UART/GIC/定时器初始化、外设基址和 QEMU 启动参数。
+- `kernel/`：放与架构/板卡无关的内核机制，包括主入口、调度器、线程、物理内存分配、日志与通用异常策略。
+- CMake 根据 `ARCH` 加载 `arch/${ARCH}/arch.cmake` 和 `cmake/${ARCH}-toolchain.cmake`，根据 `BOARD` 加载 `bsp/${BOARD}/board.cmake`。
 
 ## 4. 编译方法
 
 在工程根目录执行：
 
 ```bash
-# 1) 配置（生成 Ninja 构建文件）
-cmake -B build -G Ninja
+# 1) 配置（默认 ARCH=aarch64, BOARD=qemu_virt）
+cmake -B build -G Ninja -DARCH=aarch64 -DBOARD=qemu_virt
 
 # 2) 编译
 cmake --build build
 ```
 
-> `CMakeLists.txt` 会自动加载 `cmake/aarch64-toolchain.cmake`，无需手动指定工具链。
-> 如需显式指定，也可使用：
-> `cmake -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/aarch64-toolchain.cmake`
+> `CMakeLists.txt` 会根据 `ARCH` 自动加载 `arch/${ARCH}/arch.cmake` 与 `cmake/${ARCH}-toolchain.cmake`。
+> 根据 `BOARD` 自动加载 `bsp/${BOARD}/board.cmake`，并从中取得链接脚本和 QEMU 参数。
+> 两个变量都有默认值，只写 `cmake -B build -G Ninja` 也会选择 `aarch64/qemu_virt`。
 
 ### 编译产物
 
@@ -109,14 +137,14 @@ cmake --build build
 ### 主要编译/链接选项
 
 - C 编译：`-ffreestanding -fno-builtin -fno-stack-protector -fno-pie -mgeneral-regs-only -march=armv8-a -Wall -Wextra -Werror -O2 -g`
-- 链接：`-nostdlib -nostartfiles -no-pie -Wl,-T,linker.ld -Wl,--build-id=none -Wl,--gc-sections`
+- 链接：`-nostdlib -nostartfiles -no-pie -Wl,-T,bsp/qemu_virt/linker.ld -Wl,--build-id=none -Wl,--gc-sections`
 - 裸机环境不启用 FP/SIMD 寄存器保存（`-mgeneral-regs-only`），中断入口保持最简。
 
 ### 清理后重新编译
 
 ```bash
 rm -rf build
-cmake -B build -G Ninja
+cmake -B build -G Ninja -DARCH=aarch64 -DBOARD=qemu_virt
 cmake --build build
 ```
 
@@ -147,7 +175,7 @@ qemu-system-aarch64 \
 [mini-os] Hello OS!
 [mini-os] Stage 3: memory layout and bitmap page allocator.
 [pmm] RAM: 0x40000000 - 0x48000000 (128 MiB)
-[pmm] kernel image: 0x40000000 - 0x40024590
+[pmm] kernel image: 0x40000000 - 0x400245d0
 [pmm] page size: 4096 bytes, usable pages: 32512, free pages: 32475
 [pmm] free pages before alloc: 32475
 [pmm] alloc[0] = 0x40025000
@@ -164,16 +192,16 @@ qemu-system-aarch64 \
 [mini-os] Stage 2: exception vectors + GICv2 + generic timer (100 Hz).
 [mini-os] Stage 4: kernel threads with independent stacks.
 [mini-os] Stage 5: preemptive round-robin scheduler (25-tick timeslice).
-[thread] A: stack 0x400044e0 - 0x400084e0, initial sp=0x40008480
-[thread] B: stack 0x40008510 - 0x4000c510, initial sp=0x4000c4b0
+[thread] A: stack 0x40004520 - 0x40008520, initial sp=0x400084c0
+[thread] B: stack 0x40008550 - 0x4000c550, initial sp=0x4000c4f0
 [thread] scheduler ready: A id=1, B id=2, preemptive round-robin (25 ticks)
 [thread] starting preemptive threads (Ctrl-A X to quit)
-[thread] A running (work=32490371, tick=100)
-[thread] B running (work=32500595, tick=125)
-[thread] A running (work=65039125, tick=200)
-[thread] B running (work=65077378, tick=225)
-[thread] A running (work=97653707, tick=300)
-[thread] B running (work=97702237, tick=325)
+[thread] A running (work=57132061, tick=100)
+[thread] B running (work=57395705, tick=125)
+[thread] A running (work=114513925, tick=200)
+[thread] B running (work=114721179, tick=225)
+[thread] A running (work=171854762, tick=300)
+[thread] B running (work=172135555, tick=325)
 ...
 ```
 
@@ -192,7 +220,7 @@ qemu-system-aarch64 \
 ### 5.2 异常向量与定时器中断
 
 - 启动汇编将 `PSTATE.SPSel` 置 1（EL1h），使用 `SP_EL1`，对应向量表 `Current EL with SPx` 槽位。
-- `src/vectors.S` 中的 `vector_table` 按 2KiB 对齐，16 个槽位（每项 0x80 字节）；EL1h 的 IRQ 槽位跳转到 `irq_entry`，其余槽位进入 `unexpected_entry` 并打印 ESR/ELR/FAR 等诊断信息后停机。
+- `arch/aarch64/vectors.S` 中的 `vector_table` 按 2KiB 对齐，16 个槽位（每项 0x80 字节）；EL1h 的 IRQ 槽位跳转到 `irq_entry`，其余槽位进入 `unexpected_entry` 并打印 ESR/ELR/FAR 等诊断信息后停机。
 - `irq_entry` 保存 x0~x30、ELR_EL1、SPSR_EL1 到栈上的 `struct trap_frame`，调用 C 层统一分发函数 `irq_dispatch()`，返回后恢复现场并执行 `eret`。
 - GICv2 使能 PPI 30（非安全物理定时器），`gic_ack()` 读取 `GICC_IAR`，处理完成后写 `GICC_EOIR`。定时器中断在 EOI 之后才调用调度器，避免把仍处于 active 状态的中断带到另一个线程。
 - 定时器通过 `CNTFRQ_EL0` 获取频率，按 `TIMER_HZ=100` 计算重装值写入 `CNTP_TVAL_EL0`，并置 `CNTP_CTL_EL0.ENABLE=1`；每次中断重装 `CNTP_TVAL_EL0`。
@@ -201,7 +229,7 @@ qemu-system-aarch64 \
 
 - RAM 范围固定为 `0x40000000 - 0x48000000`（QEMU `-m 128M`），页大小 4 KiB。
 - 内核镜像使用链接脚本导出的 `__kernel_start` / `__kernel_end` 标记；`__kernel_end` 包含 `.bss`、64 KiB 启动栈、线程栈和位图。
-- 顶部 1 MiB 预留（`PMM_RESERVED_TOP`），避免分配器覆盖 QEMU 固件/设备树区域。
+- 顶部 1 MiB 预留（`BOARD_RAM_RESERVED_TOP`），避免分配器覆盖 QEMU 固件/设备树区域。
 - 内核镜像与低地址区域在位图中标记为已占用；从 `__kernel_end` 向上按页对齐后开始分配。
 - 位图使用 512 个 `uint64_t`（4 KiB）表示 32768 个物理页，位于内核 `.bss`，本身不会被分配出去。
 - `alloc_page()` 按搜索提示扫描空闲位，返回 4 KiB 对齐的物理地址；无可用页时返回 `NULL`。
@@ -212,16 +240,16 @@ qemu-system-aarch64 \
 
 - `struct thread` 是线程控制块（TCB），包含保存的栈指针、16 KiB 独立内核栈、名称、入口、线程 ID 与状态；最多支持 `MAX_THREADS=4` 个线程。
 - `thread_create()` 在 TCB 栈顶构造初始上下文：`x19` 存放线程入口地址，`x30` 存放 `thread_trampoline`，其余被调用者保存寄存器清零，`sp` 指向上下文帧底部。
-- `context_switch(old_sp, new_sp)` 在 `src/context.S` 中实现：将 x19~x28、x29(fp)、x30(lr) 压入当前栈，把当前 SP 写入 `*old_sp`，切换到 `new_sp`，恢复寄存器后 `ret` 返回。
+- `context_switch(old_sp, new_sp)` 在 `arch/aarch64/context.S` 中实现：将 x19~x28、x29(fp)、x30(lr) 压入当前栈，把当前 SP 写入 `*old_sp`，切换到 `new_sp`，恢复寄存器后 `ret` 返回。
 - 新线程第一次被调度时从 `thread_trampoline` 开始，通过 `blr x19` 进入线程入口；进入入口前执行 `msr daifclr, #2`，确保线程首次从 IRQ 上下文启动时也会开启 IRQ、可被后续定时器抢占；若入口返回则调用 `thread_exit()`。
 - `thread_yield()` 保留为协作式让出接口：将当前线程置为 READY，选择下一个 READY 线程并切换；没有其他可运行线程时继续运行当前线程。第 5 阶段的演示线程不调用它。
 - 线程入口运行在各自的栈上，定时器 IRQ 会使用当前线程的栈保存中断现场；线程循环不再 `wfi` 等待，而是持续忙循环并定期打印，以验证抢占。
-- 线程打印时短暂执行 `irq_disable()`/`irq_enable()`，防止定时器在 `kprintf()` 输出中途切换线程导致行内容交错。
+- 线程打印时短暂执行 `arch_irq_disable()`/`arch_irq_enable()`，防止定时器在 `kprintf()` 输出中途切换线程导致行内容交错。
 - `thread_exit()` 将 TCB 标记为空闲，并切换到下一个可运行线程；若没有线程则进入 `wfi` 停机。
 
 ### 5.5 抢占式轮转调度
 
-- `src/thread.h` 中 `THREAD_TIMESLICE_TICKS=25`，对应 100Hz 定时器下的 250ms 时间片。
+- `kernel/include/kernel/thread.h` 中 `THREAD_TIMESLICE_TICKS=25`，对应 100Hz 定时器下的 250ms 时间片。
 - 定时器 IRQ 路径：`irq_entry` 保存现场 → `irq_dispatch()` → `timer_irq_handler()` 累加 tick → `gic_eoi()` → `thread_tick()`。
 - `thread_tick()` 每 25 个 tick 触发一次：将当前 RUNNING 线程改为 READY，按 TCB 顺序选择下一个 READY 线程，更新 `current`/`current_index`，然后调用 `context_switch()`。
 - 抢占发生在 IRQ 上下文中：被切出线程的栈上保留着 `irq_dispatch()` → `thread_tick()` → `context_switch()` 的调用链；恢复后继续返回 `irq_dispatch()`，最终恢复 trap frame 并 `eret` 回到被中断的线程代码。
@@ -260,6 +288,7 @@ qemu-system-aarch64 \
 
 ```bash
 gdb-multiarch build/kernel.elf \
+    -ex "set architecture aarch64" \
     -ex "target remote :1234" \
     -ex "break kmain" \
     -ex "continue"
@@ -299,12 +328,12 @@ QEMU 会停在复位入口等待 `gdb-multiarch` 连接 `localhost:1234`。
 - **`gdb-multiarch: command not found`**：执行 `sudo apt-get install -y gdb-multiarch`。
 - **`ninja: command not found`**：执行 `sudo apt-get install -y ninja-build`，或改用 `cmake -B build`（Makefile 生成器）。
 - **GDB 连接 `:1234` 失败**：确认 QEMU 启动参数包含 `-s -S`，且端口 1234 未被其他 QEMU 实例占用。
-- **修改链接脚本后未重新链接**：`kernel.elf` 已将 `linker.ld` 声明为 `LINK_DEPENDS`，`cmake --build build` 会自动触发重新链接。
+- **修改链接脚本后未重新链接**：`kernel.elf` 已将 `bsp/qemu_virt/linker.ld` 声明为 `LINK_DEPENDS`，`cmake --build build` 会自动触发重新链接。
 - **QEMU 窗口无输出**：确认使用 `-nographic`（或 `-serial stdio`）并加载的是 ELF 镜像 `build/kernel.elf`。
 - **没有打印线程输出**：确认 `thread_create()` 返回非负值、`thread_start()` 被调用，且定时器 IRQ 正常（调度依赖 tick）。
 - **只有一个线程持续运行、不切换**：确认 `THREAD_TIMESLICE_TICKS` 能被定时器 tick 整除、`irq_dispatch()` 在 EOI 后调用了 `thread_tick()`，并检查 `thread_trampoline` 是否执行了 `msr daifclr, #2`。
-- **线程输出行互相穿插**：检查线程打印是否用 `irq_disable()`/`irq_enable()` 包裹；否则定时器可能在 `kprintf()` 中途抢占并切到另一个打印线程。
+- **线程输出行互相穿插**：检查线程打印是否用 `arch_irq_disable()`/`arch_irq_enable()` 包裹；否则定时器可能在 `kprintf()` 中途抢占并切到另一个打印线程。
 - **上下文切换后崩溃或卡死**：检查线程栈是否 16 字节对齐、初始上下文的 x19/x30 是否指向入口与 trampoline、`context_switch` 保存/恢复顺序是否与初始帧布局一致。
 - **出现 `UNEXPECTED EXCEPTION`**：日志会打印 vector 编号、`ESR_EL1`、`ELR_EL1`、`FAR_EL1`、`SPSR_EL1` 以及 x0~x3，可结合 `aarch64-linux-gnu-objdump -d build/kernel.elf` 定位 faulting 指令。
 - **`alloc_page()` 返回 `NULL`**：说明可用页已耗尽；检查 `pmm_free_pages()` 输出以及是否存在未释放的页。
-- **修改了 QEMU 内存大小**：`src/pmm.c` 中的 `PHYS_RAM_SIZE` 必须与 QEMU 的 `-m` 参数一致（当前固定 128 MiB），否则位图覆盖范围与实际 RAM 不符。
+- **修改了 QEMU 内存大小**：`bsp/qemu_virt/include/bsp/board.h` 中的 `BOARD_RAM_SIZE` 必须与 `bsp/qemu_virt/board.cmake` 的 `BOARD_QEMU_MEMORY` / QEMU `-m` 参数一致（当前固定 128 MiB），否则位图覆盖范围与实际 RAM 不符。
