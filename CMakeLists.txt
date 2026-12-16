@@ -22,6 +22,7 @@ set(LINKER_SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/linker.ld)
 add_executable(kernel.elf
     src/boot.S
     src/vectors.S
+    src/context.S
     src/kernel.c
     src/kprintf.c
     src/uart.c
@@ -29,6 +30,7 @@ add_executable(kernel.elf
     src/timer.c
     src/trap.c
     src/pmm.c
+    src/thread.c
 )
 
 target_include_directories(kernel.elf PRIVATE src)

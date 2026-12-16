@@ -5,6 +5,7 @@
 #include "gic.h"
 #include "kprintf.h"
 #include "pmm.h"
+#include "thread.h"
 #include "timer.h"
 #include "trap.h"
 #include "uart.h"
@@ -134,6 +135,42 @@ cleanup:
     return ok;
 }
 
+static void wait_ticks(uint64_t duration)
+{
+    uint64_t target = timer_get_ticks() + duration;
+    while (timer_get_ticks() < target) {
+        __asm__ volatile("wfi");
+    }
+}
+
+static void thread_a(void)
+{
+    uint64_t cycles = 0;
+
+    for (;;) {
+        wait_ticks(timer_hz());
+        cycles++;
+        kprintf("[thread] Thread A running (cycles=%llu, tick=%llu)\n",
+                (unsigned long long)cycles,
+                (unsigned long long)timer_get_ticks());
+        thread_yield();
+    }
+}
+
+static void thread_b(void)
+{
+    uint64_t cycles = 0;
+
+    for (;;) {
+        wait_ticks(timer_hz());
+        cycles++;
+        kprintf("[thread] Thread B running (cycles=%llu, tick=%llu)\n",
+                (unsigned long long)cycles,
+                (unsigned long long)timer_get_ticks());
+        thread_yield();
+    }
+}
+
 void kmain(void)
 {
     uart_init();
@@ -141,6 +178,7 @@ void kmain(void)
     gic_init();
     timer_init();
     pmm_init();
+    thread_init();
 
     kprintf("\n");
     kprintf("[mini-os] Hello OS!\n");
@@ -165,26 +203,21 @@ void kmain(void)
 
     kprintf("[mini-os] Stage 2: exception vectors + GICv2 + generic timer (%llu Hz).\n",
             (unsigned long long)timer_hz());
-    kprintf("[mini-os] IRQ enabled; printing tick every 1 second (Ctrl-A X to quit).\n");
+    kprintf("[mini-os] Stage 4: kernel threads with independent stacks.\n");
 
-    irq_enable();
-
-    const uint64_t hz = timer_hz();
-    uint64_t last_tick = timer_get_ticks();
-    uint64_t tick_no = 0;
-    uint64_t main_loops = 0;
-
-    for (;;) {
-        main_loops++;
-        __asm__ volatile("wfi");
-
-        uint64_t now = timer_get_ticks();
-        if (now - last_tick >= hz) {
-            last_tick = now;
-            tick_no++;
-            kprintf("[mini-os] tick = %llu (main_loops = %llu)\n",
-                    (unsigned long long)tick_no,
-                    (unsigned long long)main_loops);
+    int a_id = thread_create("A", thread_a);
+    int b_id = thread_create("B", thread_b);
+    if (a_id < 0 || b_id < 0) {
+        kprintf("[thread] ERROR: failed to create threads\n");
+        for (;;) {
+            __asm__ volatile("wfi");
         }
     }
+
+    kprintf("[thread] scheduler ready: A id=%d, B id=%d, cooperative round-robin\n",
+            a_id, b_id);
+    kprintf("[thread] starting threads (Ctrl-A X to quit)\n");
+
+    irq_enable();
+    thread_start();
 }
