@@ -12,11 +12,11 @@
 #include "kernel/thread.h"
 
 /*
- * mini-os 当前能力与性能概览（第 0~5 阶段）
+ * mini-os 当前能力与性能概览（第 0~7 阶段）
  *
  * 运行环境与边界
  * - AArch64 EL1h 裸机、单核、QEMU virt；C + 少量汇编，-ffreestanding，无 libc。
- * - 无 MMU/虚拟内存、无用户态/系统调用、无 SMP、无优先级/睡眠/阻塞队列。
+ * - 无 MMU/虚拟内存、无用户态/系统调用、无 SMP、无优先级。
  * - 当前演示选择“调度器”路线；UART 只有轮询发送，没有接收中断/命令行。
  *
  * 已具备的能力
@@ -25,12 +25,13 @@
  * - 中断：GICv2 + Generic Timer PPI30，100 Hz；IRQ 入口保存 x0-x30/ELR/SPSR。
  * - 内存：起始/大小/顶部预留由 BSP 的 BOARD_RAM_* 宏提供；4 KiB 页、位图 PMM；
  *   alloc/free 带范围、对齐、内核保留区和重复释放检查，启动时做 4 页自检。
- * - 线程：最多 4 个 TCB，每个 16 KiB 独立内核栈；抢占式 RR，并保留协作式
- *   thread_yield()；新线程经 trampoline 启动，退出后自动切到下一个 READY 线程。
+ * - 线程：最多 4 个 TCB，每个 16 KiB 独立内核栈；READY/RUNNING/BLOCKED 状态机，
+ *   抢占式 RR 并保留 thread_yield()；os_delay()/os_sleep() 按 tick 阻塞并在到期后
+ *   重新进入 READY；新线程经 trampoline 启动，退出后自动切到下一个 READY 线程。
  *
  * 调度与性能
- * - tick=10 ms，时间片 25 tick=250 ms；稳定运行时每秒 4 次调度决策，两个线程
- *   各获得约 50% CPU；调度扫描最多 MAX_THREADS=4 个 TCB，开销有界。
+ * - tick=10 ms，时间片 25 tick=250 ms；每 tick 检查阻塞链表到期项，到期线程可
+ *   立即抢占；调度扫描最多 MAX_THREADS=4 个 TCB，开销有界。
  * - context_switch 只保存 x19-x30 共 12 个通用寄存器 + SP，栈帧 96 B，不保存
  *   FP/SIMD；核心切换约 18 条指令，适合当前不使用浮点的轻量内核线程。
  * - 线程打印时关 IRQ；115200 下约 60 字符一行理论占用 ~5 ms，会带来毫秒级
@@ -38,7 +39,7 @@
  *   （宿主相关，仅作参考，不代表真实硬件性能）。
  *
  * 资源与复杂度
- * - 当前构建内核镜像结束约 0x400245d0（~145 KiB）；PMM 可用 32512 页，启动后
+ * - 当前构建内核镜像结束约 0x400249b0（~146 KiB）；PMM 可用 32512 页，启动后
  *   空闲 32475 页（约 126.9 MiB）；线程栈静态占 4 x 16 KiB = 64 KiB。
  * - alloc_page 为带 search_hint 的首次适配，空闲时接近 O(1)，最坏 O(32768)
  *   次位测试；free_page 为 O(1) 位清除；kprintf 为轮询发送，单行输出阻塞。
@@ -195,7 +196,22 @@ static void thread_loop(const char *name)
 
 static void thread_a(void)
 {
-    thread_loop("A");
+    for (;;) {
+        arch_irq_disable();
+        kprintf("[delay] A requesting 100-tick sleep\n");
+        arch_irq_enable();
+
+        uint64_t start = timer_get_ticks();
+        os_delay(100);
+        uint64_t woke = timer_get_ticks();
+
+        arch_irq_disable();
+        kprintf("[delay] A woke at tick=%llu (start=%llu, elapsed=%llu)\n",
+                (unsigned long long)woke,
+                (unsigned long long)start,
+                (unsigned long long)(woke - start));
+        arch_irq_enable();
+    }
 }
 
 static void thread_b(void)
@@ -236,6 +252,7 @@ void kmain(void)
     kprintf("[mini-os] Stage 4: kernel threads with independent stacks.\n");
     kprintf("[mini-os] Stage 5: preemptive round-robin scheduler (%d-tick timeslice).\n",
             THREAD_TIMESLICE_TICKS);
+    kprintf("[mini-os] Stage 7: blocking delay with READY/RUNNING/BLOCKED states.\n");
 
     int a_id = thread_create("A", thread_a);
     int b_id = thread_create("B", thread_b);
