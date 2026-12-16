@@ -22,6 +22,7 @@ set(LINKER_SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/linker.ld)
 add_executable(kernel.elf
     src/boot.S
     src/kernel.c
+    src/kprintf.c
     src/uart.c
 )
 

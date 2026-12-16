@@ -1,6 +1,6 @@
 # mini-os (AArch64)
 
-一个面向 ARM AArch64 的极简裸机操作系统工程。当前处于第 0 阶段：搭建交叉编译工具链与最小工程骨架，将内核编译为可引导 ELF 镜像，在 QEMU `virt` 机器上启动并通过 PL011 UART 输出信息，支持 GDB 远程调试与单步执行。
+一个面向 ARM AArch64 的极简裸机操作系统工程。当前已完成第 0~1 阶段：搭建交叉编译工具链与最小工程骨架，将内核编译为可引导 ELF 镜像，在 QEMU `virt` 机器上启动，初始化 PL011 UART 并通过简易 `kprintf` 输出内核日志，支持 GDB 远程调试与单步执行。
 
 ## 1. 目标平台与约定
 
@@ -60,8 +60,10 @@ ninja --version
 ├── linker.ld                       # 链接脚本（加载地址、段布局、64KiB 栈）
 ├── src/
 │   ├── boot.S                      # 启动汇编：屏蔽异常、设置栈、清零 bss、跳转 kmain
-│   ├── kernel.c                    # 内核入口 kmain，打印欢迎信息后进入 wfi 停机循环
-│   ├── uart.c                      # PL011 UART 轮询发送实现
+│   ├── kernel.c                    # 内核入口 kmain，打印 Hello OS! 与自检信息后进入 wfi 停机循环
+│   ├── kprintf.c                   # 简易 kprintf / ksnprintf 格式化实现
+│   ├── kprintf.h                   # kprintf 接口声明
+│   ├── uart.c                      # PL011 UART 初始化（115200 8N1）与轮询发送实现
 │   └── uart.h                      # UART 接口声明
 └── scripts/
     ├── debug.sh                    # 自动启动 QEMU(-s -S) 并调用 gdb-multiarch
@@ -131,12 +133,24 @@ qemu-system-aarch64 \
 ### 预期输出
 
 ```
-[mini-os] Hello from AArch64!
-[mini-os] Stage 0 boot OK (QEMU virt / PL011 UART).
+[mini-os] Hello OS!
+[mini-os] Stage 1: PL011 UART initialized, kprintf ready.
+[mini-os] kprintf test: dec=12345 neg=-12345 u=4294967295 hex=deadbeef HEX=CAFEBABE ptr=0x40000000 char=K str=ok pct=%
+[mini-os] width test: [00000abc] [hi      ] [   42] [42   ] [1311768467463790320]
 [mini-os] Kernel halted; attach GDB or press Ctrl-A X to quit.
 ```
 
 输出后内核在 `wfi` 循环中停机。
+
+## 5.1 kprintf 格式支持
+
+`kprintf()` 输出到 PL011 UART（`\n` 自动转为 `\r\n`）；`ksnprintf()` 格式化到内存缓冲区。
+
+- 格式符：`%c`、`%s`、`%d`、`%i`、`%u`、`%x`、`%X`、`%p`、`%%`
+- 长度修饰：`l`、`ll`、`z`
+- 标志：`-`（左对齐）、`0`（零填充）
+- 宽度：十进制数字，例如 `%08x`、`%-8s`、`%5d`
+- 暂不支持：精度、浮点数、`+`/空格标志
 
 ## 6. GDB 调试
 
