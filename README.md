@@ -1,6 +1,6 @@
 # mini-os (AArch64)
 
-一个面向 ARM AArch64 的极简裸机操作系统工程。当前已完成第 0~5 阶段：搭建交叉编译工具链与最小工程骨架，将内核编译为可引导 ELF 镜像，在 QEMU `virt` 机器上启动，初始化 PL011 UART 并通过简易 `kprintf` 输出内核日志；配置 AArch64 异常向量表、GICv2 与 ARM Generic Timer，支持定时器中断与每秒 tick 计数；结合链接脚本内核边界实现基于位图的 4KiB 物理页分配器；定义线程控制块与独立内核栈，通过汇编级上下文切换实现内核线程，并由定时器中断驱动抢占式轮转调度；支持 GDB 远程调试与单步执行。第 6 阶段完成工程分层：`arch/aarch64`、`bsp/qemu_virt`、`kernel` 三层隔离，并通过 CMake 的 `-DARCH` / `-DBOARD` 选择目标架构与板级支持包。
+一个面向 ARM AArch64 的极简裸机操作系统工程。当前已完成第 0~7 阶段：搭建交叉编译工具链与最小工程骨架，将内核编译为可引导 ELF 镜像，在 QEMU `virt` 机器上启动，初始化 PL011 UART 并通过简易 `kprintf` 输出内核日志；配置 AArch64 异常向量表、GICv2 与 ARM Generic Timer，支持定时器中断与每秒 tick 计数；结合链接脚本内核边界实现基于位图的 4KiB 物理页分配器；定义线程控制块与独立内核栈，通过汇编级上下文切换实现内核线程，并由定时器中断驱动抢占式轮转调度；支持 GDB 远程调试与单步执行。第 6 阶段完成工程分层：`arch/aarch64`、`bsp/qemu_virt`、`kernel` 三层隔离，并通过 CMake 的 `-DARCH` / `-DBOARD` 选择目标架构与板级支持包。第 7 阶段完成任务状态机与阻塞延时：TCB 增加 `THREAD_BLOCKED`、`wake_tick` 和延时链表，`os_delay()/os_sleep()` 将当前线程挂起，tick 到期后重新放入 READY 并立即参与调度。
 
 ## 1. 目标平台与约定
 
@@ -70,7 +70,7 @@ ninja --version
 │   └── include/arch/
 │       ├── barrier.h               # DSB/ISB 内存屏障封装
 │       ├── cpu.h                   # WFI 等 CPU 操作封装
-│       ├── irq.h                   # 开关中断封装
+│       ├── irq.h                   # 开关中断与 DAIF 保存/恢复封装
 │       ├── context.h               # context_switch/thread_trampoline 声明
 │       └── trap.h                  # struct trap_frame 与异常寄存器接口
 ├── bsp/qemu_virt/
@@ -87,15 +87,15 @@ ninja --version
 │       └── timer.h                 # 定时器接口声明
 ├── kernel/
 │   ├── kernel.cmake                # 内核源文件与头文件目录
-│   ├── kernel.c                    # kmain、页分配自检、线程创建与启动
+│   ├── kernel.c                    # kmain、页分配自检、A 阻塞延时/B 运行演示
 │   ├── kprintf.c                   # kprintf / ksnprintf
 │   ├── pmm.c                       # 位图物理页分配器：alloc_page/free_page
-│   ├── thread.c                    # TCB、独立内核栈、创建/启动/抢占调度/tick/退出
+│   ├── thread.c                    # TCB、状态机、延时链表、创建/调度/tick/退出
 │   ├── trap.c                      # 统一 IRQ 分发、异常诊断与停机
 │   └── include/kernel/
 │       ├── kprintf.h               # 日志接口声明
 │       ├── pmm.h                   # 物理页分配器接口
-│       ├── thread.h                # 线程/调度器接口
+│       ├── thread.h                # 线程/调度器接口、os_delay/os_sleep
 │       └── trap.h                  # 通用 trap 接口
 └── scripts/
     ├── debug.sh                    # 自动启动 QEMU(-s -S) 并调用 GDB
@@ -175,7 +175,7 @@ qemu-system-aarch64 \
 [mini-os] Hello OS!
 [mini-os] Stage 3: memory layout and bitmap page allocator.
 [pmm] RAM: 0x40000000 - 0x48000000 (128 MiB)
-[pmm] kernel image: 0x40000000 - 0x400245d0
+[pmm] kernel image: 0x40000000 - 0x400249b0
 [pmm] page size: 4096 bytes, usable pages: 32512, free pages: 32475
 [pmm] free pages before alloc: 32475
 [pmm] alloc[0] = 0x40025000
@@ -192,20 +192,25 @@ qemu-system-aarch64 \
 [mini-os] Stage 2: exception vectors + GICv2 + generic timer (100 Hz).
 [mini-os] Stage 4: kernel threads with independent stacks.
 [mini-os] Stage 5: preemptive round-robin scheduler (25-tick timeslice).
-[thread] A: stack 0x40004520 - 0x40008520, initial sp=0x400084c0
-[thread] B: stack 0x40008550 - 0x4000c550, initial sp=0x4000c4f0
+[mini-os] Stage 7: blocking delay with READY/RUNNING/BLOCKED states.
+[thread] A: stack 0x400048c0 - 0x400088c0, initial sp=0x40008860
+[thread] B: stack 0x40008900 - 0x4000c900, initial sp=0x4000c8a0
 [thread] scheduler ready: A id=1, B id=2, preemptive round-robin (25 ticks)
 [thread] starting preemptive threads (Ctrl-A X to quit)
-[thread] A running (work=57132061, tick=100)
-[thread] B running (work=57395705, tick=125)
-[thread] A running (work=114513925, tick=200)
-[thread] B running (work=114721179, tick=225)
-[thread] A running (work=171854762, tick=300)
-[thread] B running (work=172135555, tick=325)
+[delay] A requesting 100-tick sleep
+[delay] A woke at tick=100 (start=0, elapsed=100)
+[delay] A requesting 100-tick sleep
+[thread] B running (work=114485908, tick=100)
+[delay] A woke at tick=200 (start=100, elapsed=100)
+[delay] A requesting 100-tick sleep
+[thread] B running (work=228699279, tick=200)
+[delay] A woke at tick=300 (start=200, elapsed=100)
+[delay] A requesting 100-tick sleep
+[thread] B running (work=342886960, tick=300)
 ...
 ```
 
-定时器每 10ms 触发一次 IRQ，中断处理中重新装载定时器并累加 tick。第 5 阶段起，定时器 IRQ 在完成 EOI 后调用 `thread_tick()`：每 25 个 tick（250ms）将当前线程置为 READY，并切换到下一个 READY 线程。两个线程只做忙循环，每秒打印一次，**不调用 `thread_yield()`**；A/B 能持续交替输出且各自的 `work` 单调增长，证明定时器中断能够抢占当前线程并完成轮转调度。`work` 的绝对值取决于宿主机速度，每次运行会不同。
+定时器每 10ms 触发一次 IRQ，中断处理中重新装载定时器并累加 tick。第 5 阶段起，定时器 IRQ 在完成 EOI 后调用 `thread_tick()`：每 25 个 tick（250ms）将当前 RUNNING 线程置为 READY，并切换到下一个 READY 线程。第 7 阶段 A 线程改为阻塞延时演示：A 在 tick=0 调用 `os_delay(100)` 后进入 BLOCKED 并让出 CPU，B 持续运行并打印；tick=100 时 `thread_tick()` 唤醒 A，A 记录 `elapsed=100`，随后再次睡眠。`work` 的绝对值取决于宿主机速度，每次运行会不同。
 
 ### 5.1 kprintf 格式支持
 
@@ -238,23 +243,49 @@ qemu-system-aarch64 \
 
 ### 5.4 内核线程与上下文切换
 
-- `struct thread` 是线程控制块（TCB），包含保存的栈指针、16 KiB 独立内核栈、名称、入口、线程 ID 与状态；最多支持 `MAX_THREADS=4` 个线程。
+- `struct thread` 是线程控制块（TCB），包含保存的栈指针、16 KiB 独立内核栈、名称、入口、线程 ID、状态、`wake_tick` 和延时链表指针；最多支持 `MAX_THREADS=4` 个线程。
 - `thread_create()` 在 TCB 栈顶构造初始上下文：`x19` 存放线程入口地址，`x30` 存放 `thread_trampoline`，其余被调用者保存寄存器清零，`sp` 指向上下文帧底部。
 - `context_switch(old_sp, new_sp)` 在 `arch/aarch64/context.S` 中实现：将 x19~x28、x29(fp)、x30(lr) 压入当前栈，把当前 SP 写入 `*old_sp`，切换到 `new_sp`，恢复寄存器后 `ret` 返回。
 - 新线程第一次被调度时从 `thread_trampoline` 开始，通过 `blr x19` 进入线程入口；进入入口前执行 `msr daifclr, #2`，确保线程首次从 IRQ 上下文启动时也会开启 IRQ、可被后续定时器抢占；若入口返回则调用 `thread_exit()`。
-- `thread_yield()` 保留为协作式让出接口：将当前线程置为 READY，选择下一个 READY 线程并切换；没有其他可运行线程时继续运行当前线程。第 5 阶段的演示线程不调用它。
-- 线程入口运行在各自的栈上，定时器 IRQ 会使用当前线程的栈保存中断现场；线程循环不再 `wfi` 等待，而是持续忙循环并定期打印，以验证抢占。
+- `thread_yield()` 保留为协作式让出接口：将当前线程置为 READY，选择下一个 READY 线程并切换；没有其他可运行线程时继续运行当前线程。
+- `os_delay(ticks)` 将当前 RUNNING 线程置为 BLOCKED，记录绝对唤醒节拍 `wake_tick = now + ticks`，插入按 `wake_tick` 升序的延时链表，然后切换到下一个 READY 线程；`os_sleep()` 是它的别名。
+- 线程入口运行在各自的栈上，定时器 IRQ 会使用当前线程的栈保存中断现场；A 通过 `os_delay()` 阻塞，B 持续忙循环并定期打印，以验证阻塞唤醒与抢占。
 - 线程打印时短暂执行 `arch_irq_disable()`/`arch_irq_enable()`，防止定时器在 `kprintf()` 输出中途切换线程导致行内容交错。
-- `thread_exit()` 将 TCB 标记为空闲，并切换到下一个可运行线程；若没有线程则进入 `wfi` 停机。
+- `thread_exit()` 将 TCB 标记为空闲，并切换到下一个可运行线程；若线程仍挂在延时链表上会先移除；若没有线程则进入 `wfi` 停机。
 
 ### 5.5 抢占式轮转调度
 
 - `kernel/include/kernel/thread.h` 中 `THREAD_TIMESLICE_TICKS=25`，对应 100Hz 定时器下的 250ms 时间片。
 - 定时器 IRQ 路径：`irq_entry` 保存现场 → `irq_dispatch()` → `timer_irq_handler()` 累加 tick → `gic_eoi()` → `thread_tick()`。
-- `thread_tick()` 每 25 个 tick 触发一次：将当前 RUNNING 线程改为 READY，按 TCB 顺序选择下一个 READY 线程，更新 `current`/`current_index`，然后调用 `context_switch()`。
+- `thread_tick()` 每个 tick 先检查延时链表，唤醒所有 `wake_tick <= now` 的线程；只要本轮有线程到期，就立即触发切换。
+- 没有到期线程时，`thread_tick()` 每 25 个 tick 做一次 RR：将当前 RUNNING 线程改为 READY，按 TCB 顺序选择下一个 READY 线程，更新 `current`/`current_index`，然后调用 `context_switch()`。
 - 抢占发生在 IRQ 上下文中：被切出线程的栈上保留着 `irq_dispatch()` → `thread_tick()` → `context_switch()` 的调用链；恢复后继续返回 `irq_dispatch()`，最终恢复 trap frame 并 `eret` 回到被中断的线程代码。
 - 新线程首次被调度时可能在 IRQ 屏蔽状态下开始执行，因此 `thread_trampoline` 显式清 `PSTATE.I`，避免新线程永久关中断而无法被再次抢占。
 - 定时器中断先 EOI 再切换，防止旧中断的 active 状态跨线程保留；每个线程使用独立栈，中断现场和调度调用链互不覆盖。
+
+### 5.6 任务状态机与阻塞延时
+
+状态转换：
+
+- `READY -> RUNNING`：调度器选中该线程。
+- `RUNNING -> READY`：时间片到期或被 `thread_yield()` 让出 CPU。
+- `RUNNING -> BLOCKED`：当前线程调用 `os_delay(ticks)`。
+- `BLOCKED -> READY`：`thread_tick()` 发现 `wake_tick <= timer_get_ticks()`。
+- `RUNNING -> UNUSED`：线程入口返回或显式退出。
+
+实现要点：
+
+- `wake_tick` 使用绝对 tick 值，延时链表按 `wake_tick` 升序插入；最大 4 个 TCB 时插入/扫描开销都很小。
+- `os_delay()` 使用 `arch_irq_save()` 保存并关闭 IRQ，保证“状态改为 BLOCKED、插入链表、选择下一个线程、切换上下文”这一组操作不会被 tick 中断打断。
+- 线程被唤醒并重新调度后，`os_delay()` 通过 `arch_irq_restore()` 恢复进入延时前的 DAIF 状态。
+- `thread_tick()` 在每个 tick 都检查到期项；到期线程不必等到 25-tick 时间片边界即可被调度，满足 100 tick 延时后立即恢复。
+- 当前实现要求调用 `os_delay()` 时存在另一个 READY 线程；若没有可切换线程，函数会直接返回，避免单线程环境下无上下文可切换而死锁。
+
+验收观察：
+
+- A 在 tick=0 进入 BLOCKED，B 在 tick=100、200、300、400 持续打印。
+- A 分别在 tick=100、200、300、400 被唤醒，日志中的 `elapsed=100` 表示请求的 100 个 tick 已到点。
+- GDB 在 `wake_expired(now=100)` 处可观察 A 的状态为 `THREAD_BLOCKED=3`、`wake_tick=100`，随后 A 变为 READY 并被调度。
 
 ## 6. GDB 调试
 
@@ -304,7 +335,9 @@ break kmain                 # 在 kmain 下断点
 break irq_dispatch          # 在中断分发入口下断点（配合定时器中断）
 break timer_irq_handler     # 在定时器中断处理函数下断点
 break context_switch        # 在上下文切换函数下断点
-break thread_tick           # 在定时器抢占调度点下断点
+break thread_tick           # 在定时器抢占/唤醒调度点下断点
+break os_delay              # 在阻塞延时入口下断点
+break wake_expired          # 在到期唤醒检查处下断点
 break thread_yield          # 在协作式让出点下断点
 continue                    # 继续运行
 layout src                  # 进入 TUI 源码视图（可选）
@@ -332,6 +365,8 @@ QEMU 会停在复位入口等待 `gdb-multiarch` 连接 `localhost:1234`。
 - **QEMU 窗口无输出**：确认使用 `-nographic`（或 `-serial stdio`）并加载的是 ELF 镜像 `build/kernel.elf`。
 - **没有打印线程输出**：确认 `thread_create()` 返回非负值、`thread_start()` 被调用，且定时器 IRQ 正常（调度依赖 tick）。
 - **只有一个线程持续运行、不切换**：确认 `THREAD_TIMESLICE_TICKS` 能被定时器 tick 整除、`irq_dispatch()` 在 EOI 后调用了 `thread_tick()`，并检查 `thread_trampoline` 是否执行了 `msr daifclr, #2`。
+- **A 调用 `os_delay()` 后不恢复**：确认 `thread_tick()` 每个 tick 都调用了 `wake_expired()`，且 `wake_tick` 使用的是绝对 tick；同时检查定时器 tick 是否持续递增。
+- **A 的 `elapsed` 比请求值大**：延时从 `os_delay()` 内部读取的当前 tick 开始计算；若日志在调用前打印时间戳，打印本身可能跨越一个 tick。当前演示在 `os_delay()` 前立即读取 `start`，正常情况下应看到精确的 100。
 - **线程输出行互相穿插**：检查线程打印是否用 `arch_irq_disable()`/`arch_irq_enable()` 包裹；否则定时器可能在 `kprintf()` 中途抢占并切到另一个打印线程。
 - **上下文切换后崩溃或卡死**：检查线程栈是否 16 字节对齐、初始上下文的 x19/x30 是否指向入口与 trampoline、`context_switch` 保存/恢复顺序是否与初始帧布局一致。
 - **出现 `UNEXPECTED EXCEPTION`**：日志会打印 vector 编号、`ESR_EL1`、`ELR_EL1`、`FAR_EL1`、`SPSR_EL1` 以及 x0~x3，可结合 `aarch64-linux-gnu-objdump -d build/kernel.elf` 定位 faulting 指令。
