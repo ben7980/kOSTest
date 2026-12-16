@@ -15,6 +15,7 @@ enum thread_state {
     THREAD_UNUSED = 0,
     THREAD_READY,
     THREAD_RUNNING,
+    THREAD_BLOCKED,
 };
 
 struct thread {
@@ -23,8 +24,10 @@ struct thread {
     const char *name;
     thread_entry_t entry;
     uint64_t id;
+    uint64_t wake_tick;
     enum thread_state state;
     int used;
+    struct thread *delay_next;
 };
 
 void thread_init(void);
@@ -33,6 +36,8 @@ void thread_start(void) __attribute__((noreturn));
 void thread_yield(void);
 void thread_tick(void);
 void thread_exit(void) __attribute__((noreturn));
+void os_delay(uint64_t ticks);
+void os_sleep(uint64_t ticks);
 
 struct thread *thread_current(void);
 
