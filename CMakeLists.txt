@@ -28,6 +28,7 @@ add_executable(kernel.elf
     src/gic.c
     src/timer.c
     src/trap.c
+    src/pmm.c
 )
 
 target_include_directories(kernel.elf PRIVATE src)
