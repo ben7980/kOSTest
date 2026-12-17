@@ -4,6 +4,7 @@
 
 #include "arch/cpu.h"
 #include "arch/irq.h"
+#include "arch/mmu.h"
 #include "arch/trap.h"
 #include "bsp/board.h"
 #include "bsp/timer.h"
@@ -15,14 +16,16 @@
 #include "kernel/thread.h"
 
 /*
- * mini-os 当前能力与性能概览（第 0~10 阶段）
- * mini-os current capabilities and performance overview (Stages 0-10)
+ * mini-os 当前能力与性能概览（第 0~11 阶段）
+ * mini-os current capabilities and performance overview (Stages 0-11)
  *
  * 运行环境与边界 / Runtime environment and boundaries
  * - AArch64 EL1h 裸机、单核、QEMU virt；C + 少量汇编，-ffreestanding，无 libc。
  *   AArch64 EL1h bare metal, single-core QEMU virt; C + small asm, -ffreestanding, no libc.
- * - 无 MMU/虚拟内存、无用户态/系统调用、无 SMP；调度支持 32 级静态优先级。
- *   No MMU/virtual memory, user mode/syscalls, or SMP; scheduler has 32 static priorities.
+ * - 无用户态/系统调用、无 SMP；调度支持 32 级静态优先级；MMU 默认关闭，可通过
+ *   MINI_OS_MMU_EXPERIMENT 构建选项启用 AArch64 恒等映射实验。
+ *   No user mode/syscalls or SMP; 32 static scheduler priorities; MMU is off by default,
+ *   with an opt-in AArch64 identity-map experiment via MINI_OS_MMU_EXPERIMENT.
  * - 当前演示选择“调度器 + 中断驱动命令行”路线；UART RX 由中断接收并投递消息队列。
  *   Demo follows the scheduler + interrupt-driven CLI path; UART RX feeds a message queue.
  *
@@ -30,9 +33,9 @@
  * - 启动：boot.S 设置 SP_EL1、清 bss；2 KiB 对齐异常向量表；GDB 远程调试符号。
  *   Boot: boot.S sets SP_EL1 and clears bss; 2 KiB aligned vector table; GDB symbols.
  * - 串口：PL011 UART0 115200 8N1；kprintf 轮询发送并支持常用格式；RX 中断经
- *   SPI1/INTID33，ISR 排空 FIFO 写入 64 字节消息队列，交互 shell 解析 help/ps/ticks。
+ *   SPI1/INTID33，ISR 排空 FIFO 写入 64 字节消息队列，交互 shell 解析 help/ps/diag/ticks。
  *   UART: PL011 UART0 115200 8N1; kprintf polls TX; RX IRQ via SPI1/INTID33 drains
- *   FIFO into a 64-byte message queue; interactive shell handles help/ps/ticks.
+ *   FIFO into a 64-byte message queue; interactive shell handles help/ps/diag/ticks.
  * - 中断：GICv2 + Generic Timer PPI30（100 Hz）+ UART0 SPI1；IRQ 入口保存
  *   x0-x30/ELR/SPSR；arch_irq_save()/arch_irq_restore() 维护嵌套层数，阻塞接口
  *   拒绝关中断调用；IRQ 唤醒更高优先级线程时，EOI 后立即 thread_irq_preempt()。
@@ -45,16 +48,32 @@
  *   alloc/free check range, alignment, reserved kernel area, and double-free; 4-page self-test.
  * - 线程：4 个 TCB = 1 个内建 idle + 最多 3 个用户线程，每个 16 KiB 独立内核栈；
  *   selftest/shell/worker 分工演示消息队列、UART 回调与后台心跳；READY/RUNNING/
- *   BLOCKED 状态机，32 级优先级抢占 + 同优先级 RR，并保留 thread_yield()；
+ *   BLOCKED/FAULTED 状态机，32 级优先级抢占 + 同优先级 RR，并保留 thread_yield()；
  *   os_delay()/os_sleep() 按 tick 阻塞，高优先级线程到期后可立即抢占；新线程经
  *   trampoline 启动，退出后自动切到下一个最高优先级 READY 线程；无就绪线程时
- *   idle 执行 arch_wfi()，不忙等；thread_snapshot() 关 IRQ 复制线程元数据供 ps 使用。
+ *   idle 执行 arch_wfi()，不忙等；每个栈底部保留 2 字 canary 与填充模式，tick/yield/
+ *   reschedule 校验 canary 与 SP 范围，失败标记 FAULTED 并隔离且不再入队；
+ *   thread_snapshot() 关 IRQ 复制元数据、run/tick 计数与栈水位/canary 状态供 ps/diag 使用；
+ *   selftest 故意破坏 canary 验证告警与隔离，shell 继续运行。
  *   Threads: 4 TCBs = 1 built-in idle + up to 3 user threads, each with a 16 KiB stack;
  *   selftest/shell/worker demonstrate msgq, UART callback, and heartbeat; READY/RUNNING/
- *   BLOCKED state machine with 32-level priority preemption, same-priority RR, and
+ *   BLOCKED/FAULTED state machine with 32-level priority preemption, same-priority RR, and
  *   thread_yield(); tick-based blocking delay/sleep allows immediate preemption on expiry;
  *   trampoline starts new threads and exit switches to the highest READY thread; idle runs
- *   arch_wfi() when nothing else is ready; thread_snapshot() copies metadata with IRQ off.
+ *   arch_wfi() when nothing else is ready; each stack reserves a 2-word canary and fill
+ *   pattern; tick/yield/reschedule checks canary and SP bounds, marks failures FAULTED and
+ *   isolates them from re-enqueue; thread_snapshot() copies metadata, run/tick counters,
+ *   stack watermark, and canary state with IRQ off for ps/diag; selftest deliberately
+ *   corrupts its canary to verify the warning and isolation while shell stays alive.
+ * - MMU：默认关闭；-DMINI_OS_MMU_EXPERIMENT=ON 构建安装 4 KiB 对齐静态 L1 恒等表，
+ *   映射两个 1 GiB block：低 1 GiB 为 Attr1 Device-nGnRnE（PXN/UXN），0x40000000
+ *   起始窗口为 Attr0 Normal WBWA inner-shareable；配置 MAIR/TCR/TTBR0/TTBR1，
+ *   打开 SCTLR_EL1.M/C/I 并清 WXN；关闭时 arch_mmu_init() 为空操作。
+ *   MMU: off by default; -DMINI_OS_MMU_EXPERIMENT=ON installs a 4 KiB-aligned static L1
+ *   identity table mapping two 1 GiB blocks: low 1 GiB is Attr1 Device-nGnRnE (PXN/UXN)
+ *   and the 0x40000000 window is Attr0 Normal WBWA inner-shareable; programs
+ *   MAIR/TCR/TTBR0/TTBR1, enables SCTLR_EL1.M/C/I, clears WXN; arch_mmu_init() is a no-op
+ *   when disabled.
  * - 同步：计数/二值信号量、互斥锁、优先级继承（保存 base_priority）；等待队列阻塞
  *   而非自旋；sem_post_from_isr() 只维护计数/唤醒就绪线程，不阻塞、不让位。
  *   Sync: counting/binary semaphores, mutexes, and base_priority priority inheritance;
@@ -68,12 +87,13 @@
  *   wake by priority and remove themselves on timeout; UART RX queue holds 64 x 1-byte items.
  *
  * 调度与性能 / Scheduling and performance
- * - tick=10 ms，同优先级时间片 25 tick=250 ms；每 tick 检查阻塞链表到期项，
- *   ready_enqueue() 在发现更高优先级线程时设置 need_resched；普通调度在下一 tick
- *   抢占，UART IRQ 唤醒时在 EOI 后立即 thread_irq_preempt()。
- *   tick=10 ms, same-priority timeslice is 25 ticks=250 ms; each tick expires blocking
- *   delays and msgq wait timeouts; ready_enqueue() sets need_resched for a higher-priority
- *   thread, picked at the next tick, while UART IRQ wakeups switch right after EOI.
+ * - tick=10 ms，同优先级时间片 25 tick=250 ms；每 tick 先校验当前线程 canary 与 SP，
+ *   再检查阻塞链表到期项；ready_enqueue() 在发现更高优先级线程时设置 need_resched；
+ *   普通调度在下一 tick 抢占，UART IRQ 唤醒时在 EOI 后立即 thread_irq_preempt()。
+ *   tick=10 ms, same-priority timeslice is 25 ticks=250 ms; each tick checks the current
+ *   canary and SP before expiring blocking delays and msgq wait timeouts; ready_enqueue()
+ *   sets need_resched for a higher-priority thread, picked at the next tick, while UART IRQ
+ *   wakeups switch right after EOI.
  * - 就绪队列为 32 条环形队列 + 32 位 bitmap；ready_dequeue_highest() 用 ctz
  *   选择最高优先级，分发 O(1)；优先级变化时 ready_remove() 只扫描受影响队列
  *   （最多 4 个 TCB）并重新入队；同步/消息队列等待链表同样最多扫描 4 个 TCB。
@@ -90,12 +110,15 @@
  *   preemption can interleave thread logs; the serial write itself is blocking.
  *
  * 资源与复杂度 / Resources and complexity
- * - 当前构建内核镜像结束约 0x400276f0（~158 KiB）；PMM 可用 32512 页，启动后
- *   空闲 32472 页（约 126.8 MiB）；线程栈静态占 4 x 16 KiB = 64 KiB，UART RX
- *   队列静态缓冲 64 B。
- *   Current kernel image ends near 0x400276f0 (~158 KiB); PMM has 32512 usable pages
- *   and 32472 free after boot (~126.8 MiB); static thread stacks use 4 x 16 KiB = 64 KiB
- *   and the UART RX queue buffer uses 64 B.
+ * - 默认构建内核镜像结束约 0x40028290（~161 KiB）；PMM 可用 32512 页，启动后
+ *   空闲 32471 页（约 126.8 MiB）；线程栈静态占 4 x 16 KiB = 64 KiB，UART RX
+ *   队列静态缓冲 64 B。启用 MMU 实验后多出 4 KiB 对齐 L1 表与相关代码，观测为
+ *   镜像结束约 0x4002a730（~170 KiB）、空闲 32469 页；数值随构建选项变化。
+ *   Default image ends near 0x40028290 (~161 KiB); PMM has 32512 usable pages and
+ *   32471 free after boot (~126.8 MiB); static thread stacks use 4 x 16 KiB = 64 KiB
+ *   and the UART RX queue buffer uses 64 B. The MMU experiment adds a 4 KiB-aligned L1
+ *   table and code, observed ending near 0x4002a730 (~170 KiB) with 32469 free pages;
+ *   values vary with build options.
  * - alloc_page 为带 search_hint 的首次适配，空闲时接近 O(1)，最坏 O(32768)
  *   次位测试；free_page 为 O(1) 位清除；kprintf 为轮询发送，单行输出阻塞。
  *   alloc_page is first-fit with search_hint, near O(1) when free, worst O(32768) bit
@@ -332,7 +355,11 @@ static void thread_msgq_test(void)
             ok ? "PASSED" : "FAILED",
             (unsigned long long)empty_elapsed,
             (unsigned long long)full_elapsed);
+    kprintf("[stack] selftest: corrupting canary to simulate stack overflow; expect FAULTED isolation\n");
     sem_post(&boot_test_done);
+    thread_stack_corrupt_canary();
+    thread_yield();
+    kprintf("[stack] ERROR: corrupted selftest thread resumed\n");
     thread_exit();
 }
 
@@ -372,6 +399,8 @@ static const char *state_name(enum thread_state state)
         return "RUNNING";
     case THREAD_BLOCKED:
         return "BLOCKED";
+    case THREAD_FAULTED:
+        return "FAULTED";
     default:
         return "?";
     }
@@ -400,7 +429,7 @@ static void shell_exec(char *line)
     }
 
     if (text_eq(cmd, "help")) {
-        kprintf("[shell] commands: help, ps, ticks\n");
+        kprintf("[shell] commands: help, ps, diag, ticks\n");
         return;
     }
 
@@ -417,6 +446,13 @@ static void shell_exec(char *line)
                     state_name(infos[i].state));
         }
         kprintf("[shell] %d thread(s)\n", count);
+        return;
+    }
+
+    if (text_eq(cmd, "diag")) {
+        kprintf("[diag] mmu_enabled=%s\n",
+                arch_mmu_enabled() ? "true" : "false");
+        thread_diag_print();
         return;
     }
 
@@ -439,7 +475,7 @@ static void shell_exec(char *line)
 static void thread_shell(void)
 {
     sem_wait(&boot_test_done);
-    kprintf("[shell] Stage 10 interrupt-driven shell ready (help, ps, ticks)\n");
+    kprintf("[shell] Stage 11 shell ready (help, ps, diag, ticks)\n");
     shell_prompt();
 
     char line[SHELL_LINE_MAX];
@@ -502,10 +538,13 @@ void kmain(void)
     arch_trap_init();
     board_init();
     pmm_init();
+    arch_mmu_init();
     thread_init();
 
     kprintf("\n");
     kprintf("[mini-os] Hello OS!\n");
+    kprintf("[mmu] identity-map experiment %s: Normal=Attr0 WBWA inner-shareable, Device=Attr1 nGnRnE\n",
+            arch_mmu_enabled() ? "ENABLED" : "disabled");
     kprintf("[mini-os] Stage 3: memory layout and bitmap page allocator.\n");
     kprintf("[pmm] RAM: 0x%llx - 0x%llx (%llu MiB)\n",
             (unsigned long long)pmm_ram_start(),
@@ -534,6 +573,7 @@ void kmain(void)
     kprintf("[mini-os] Stage 8: priority preemption, 32 ready queues, nested IRQ guards.\n");
     kprintf("[mini-os] Stage 9: semaphores, mutexes, and basic priority inheritance.\n");
     kprintf("[mini-os] Stage 10: UART RX IRQ, message queues, and interrupt-driven shell.\n");
+    kprintf("[mini-os] Stage 11: stack canary guards, diagnostics, and MMU attribute hook.\n");
 
     sem_init(&boot_test_done, 0);
     bool uart_q_ok = msgq_init(&uart_rx_queue, uart_rx_storage,
@@ -554,7 +594,7 @@ void kmain(void)
     int shell_id = thread_create_with_priority("shell", thread_shell, PRIORITY_SHELL);
     int worker_id = thread_create_with_priority("worker", thread_worker, PRIORITY_WORKER);
     if (!uart_q_ok || !msgq_ok || test_id < 0 || shell_id < 0 || worker_id < 0) {
-        kprintf("[thread] ERROR: Stage 10 initialization failed\n");
+        kprintf("[thread] ERROR: Stage 11 initialization failed\n");
         for (;;) {
             arch_wfi();
         }
@@ -564,12 +604,15 @@ void kmain(void)
             test_id, (unsigned)PRIORITY_SELFTEST,
             shell_id, (unsigned)PRIORITY_SHELL,
             worker_id, (unsigned)PRIORITY_WORKER);
+    kprintf("[thread] stack guard: %u canary words, usable=%lu B; checks on tick/yield/reschedule\n",
+            (unsigned)THREAD_STACK_GUARD_WORDS,
+            (unsigned long)THREAD_STACK_USABLE_BYTES);
 
     uart_set_rx_callback(uart_rx_callback);
     uart_enable_rx_irq();
     kprintf("[uart] PL011 RX IRQ %u enabled; RX queue capacity %u\n",
             (unsigned)IRQ_UART0, (unsigned)UART_RX_QUEUE_CAPACITY);
-    kprintf("[thread] starting Stage 10 shell (Ctrl-A X to quit)\n");
+    kprintf("[thread] starting Stage 11 shell (Ctrl-A X to quit)\n");
 
     arch_irq_enable();
     thread_start();
