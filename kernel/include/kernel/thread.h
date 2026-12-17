@@ -4,6 +4,10 @@
 #include <stdint.h>
 
 #define MAX_THREADS 4
+#define THREAD_PRIORITY_LEVELS 32
+#define THREAD_PRIORITY_HIGHEST 0
+#define THREAD_PRIORITY_LOWEST 31
+#define THREAD_PRIORITY_DEFAULT 16
 #define THREAD_STACK_SIZE 0x4000UL
 #define THREAD_STACK_WORDS (THREAD_STACK_SIZE / sizeof(uint64_t))
 /* 100 Hz 定时器下 25 tick = 250 ms 时间片 */
@@ -25,6 +29,8 @@ struct thread {
     thread_entry_t entry;
     uint64_t id;
     uint64_t wake_tick;
+    uint8_t priority;
+    uint32_t irq_nest;
     enum thread_state state;
     int used;
     struct thread *delay_next;
@@ -32,6 +38,7 @@ struct thread {
 
 void thread_init(void);
 int thread_create(const char *name, thread_entry_t entry);
+int thread_create_with_priority(const char *name, thread_entry_t entry, uint8_t priority);
 void thread_start(void) __attribute__((noreturn));
 void thread_yield(void);
 void thread_tick(void);

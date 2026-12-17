@@ -11,15 +11,17 @@
 
 static struct thread threads[MAX_THREADS] __attribute__((aligned(16)));
 static struct thread *current;
-static int current_index = -1;
 static uint64_t next_thread_id;
 static uint64_t *bootstrap_sp;
 static struct thread *delay_head;
 
-static int index_of(const struct thread *t)
-{
-    return (int)(t - threads);
-}
+/* 每个优先级一条环形就绪队列；bitmap 的最低置位即最高优先级。 */
+static struct thread *ready_queues[THREAD_PRIORITY_LEVELS][MAX_THREADS];
+static uint8_t ready_head[THREAD_PRIORITY_LEVELS];
+static uint8_t ready_tail[THREAD_PRIORITY_LEVELS];
+static uint8_t ready_count[THREAD_PRIORITY_LEVELS];
+static uint32_t ready_bitmap;
+static volatile bool need_resched;
 
 static void build_initial_context(struct thread *t)
 {
@@ -35,17 +37,62 @@ static void build_initial_context(struct thread *t)
     t->sp = sp;
 }
 
-static struct thread *find_next_ready(void)
+static bool blocking_allowed(const char *name)
 {
-    int start = (current_index < 0) ? 0 : current_index + 1;
-
-    for (int n = 0; n < MAX_THREADS; n++) {
-        int idx = (start + n) % MAX_THREADS;
-        if (threads[idx].used && threads[idx].state == THREAD_READY) {
-            return &threads[idx];
-        }
+    if (arch_irq_nest() != 0 || !arch_irq_enabled()) {
+        kprintf("[irq] ERROR: %s called with IRQ disabled (nest=%u)\n",
+                name, (unsigned)arch_irq_nest());
+        return false;
     }
-    return NULL;
+    return true;
+}
+
+static void ready_enqueue(struct thread *t)
+{
+    uint8_t priority = t->priority;
+    uint8_t tail = ready_tail[priority];
+
+    ready_queues[priority][tail] = t;
+    ready_tail[priority] = (uint8_t)((tail + 1U) % MAX_THREADS);
+    ready_count[priority]++;
+    ready_bitmap |= 1U << priority;
+    t->state = THREAD_READY;
+
+    if (current != NULL && t != current && t->priority < current->priority) {
+        need_resched = true;
+    }
+}
+
+static struct thread *ready_dequeue_highest(void)
+{
+    if (ready_bitmap == 0) {
+        return NULL;
+    }
+
+    uint32_t priority = (uint32_t)__builtin_ctz(ready_bitmap);
+    struct thread *t = ready_queues[priority][ready_head[priority]];
+
+    ready_head[priority] = (uint8_t)((ready_head[priority] + 1U) % MAX_THREADS);
+    ready_count[priority]--;
+    if (ready_count[priority] == 0) {
+        ready_bitmap &= ~(1U << priority);
+    }
+    return t;
+}
+
+/*
+ * 切换前把当前上下文的中断嵌套层数保存到 TCB，再把下一个线程的层数装入
+ * 当前 CPU 计数。这样协作式 yield 在 guard 内切出、稍后恢复时，仍能按原
+ * token 准确执行最后一次 irq_restore()。
+ */
+static void switch_to(struct thread *prev, struct thread *next)
+{
+    if (prev != NULL) {
+        prev->irq_nest = arch_irq_nest();
+    }
+    arch_irq_nest_set(next->irq_nest);
+    current = next;
+    context_switch(prev != NULL ? &prev->sp : &bootstrap_sp, next->sp);
 }
 
 static void delay_insert(struct thread *t)
@@ -84,7 +131,7 @@ static bool wake_expired(uint64_t now)
         t->delay_next = NULL;
 
         if (t->used && t->state == THREAD_BLOCKED) {
-            t->state = THREAD_READY;
+            ready_enqueue(t);
             woke = true;
         }
     }
@@ -100,66 +147,105 @@ void thread_init(void)
         threads[i].entry = NULL;
         threads[i].id = 0;
         threads[i].wake_tick = 0;
+        threads[i].priority = THREAD_PRIORITY_DEFAULT;
+        threads[i].irq_nest = 0;
         threads[i].state = THREAD_UNUSED;
         threads[i].used = 0;
         threads[i].delay_next = NULL;
     }
+
+    for (int priority = 0; priority < THREAD_PRIORITY_LEVELS; priority++) {
+        ready_head[priority] = 0;
+        ready_tail[priority] = 0;
+        ready_count[priority] = 0;
+        for (int i = 0; i < MAX_THREADS; i++) {
+            ready_queues[priority][i] = NULL;
+        }
+    }
+
     current = NULL;
-    current_index = -1;
     next_thread_id = 1;
     delay_head = NULL;
+    ready_bitmap = 0;
+    need_resched = false;
+}
+
+int thread_create_with_priority(const char *name, thread_entry_t entry, uint8_t priority)
+{
+    if (entry == NULL || priority >= THREAD_PRIORITY_LEVELS) {
+        return -1;
+    }
+
+    bool can_preempt = arch_irq_nest() == 0 && arch_irq_enabled();
+    irq_state_t state = irq_save();
+    struct thread *t = NULL;
+
+    for (int i = 0; i < MAX_THREADS; i++) {
+        if (!threads[i].used) {
+            t = &threads[i];
+            break;
+        }
+    }
+
+    if (t == NULL) {
+        irq_restore(state);
+        return -1;
+    }
+
+    t->name = name;
+    t->entry = entry;
+    t->id = next_thread_id++;
+    t->wake_tick = 0;
+    t->priority = priority;
+    t->irq_nest = 0;
+    t->state = THREAD_READY;
+    t->used = 1;
+    t->delay_next = NULL;
+    build_initial_context(t);
+    ready_enqueue(t);
+
+    bool preempt = current != NULL && priority < current->priority;
+    uint64_t id = t->id;
+    uint64_t stack_bottom = (uint64_t)(uintptr_t)t->stack;
+    uint64_t stack_top = (uint64_t)(uintptr_t)(t->stack + THREAD_STACK_WORDS);
+    uint64_t initial_sp = (uint64_t)(uintptr_t)t->sp;
+    irq_restore(state);
+
+    kprintf("[thread] %s: priority=%u, stack 0x%llx - 0x%llx, initial sp=0x%llx\n",
+            name,
+            (unsigned)priority,
+            (unsigned long long)stack_bottom,
+            (unsigned long long)stack_top,
+            (unsigned long long)initial_sp);
+
+    if (can_preempt && preempt) {
+        thread_yield();
+    }
+
+    return (int)id;
 }
 
 int thread_create(const char *name, thread_entry_t entry)
 {
-    if (entry == NULL) {
-        return -1;
-    }
-
-    for (int i = 0; i < MAX_THREADS; i++) {
-        if (threads[i].used) {
-            continue;
-        }
-
-        threads[i].name = name;
-        threads[i].entry = entry;
-        threads[i].id = next_thread_id++;
-        threads[i].wake_tick = 0;
-        threads[i].state = THREAD_READY;
-        threads[i].used = 1;
-        threads[i].delay_next = NULL;
-        build_initial_context(&threads[i]);
-
-        uint64_t stack_bottom = (uint64_t)(uintptr_t)threads[i].stack;
-        uint64_t stack_top = (uint64_t)(uintptr_t)(threads[i].stack + THREAD_STACK_WORDS);
-        kprintf("[thread] %s: stack 0x%llx - 0x%llx, initial sp=%p\n",
-                name,
-                (unsigned long long)stack_bottom,
-                (unsigned long long)stack_top,
-                (void *)threads[i].sp);
-
-        return (int)threads[i].id;
-    }
-
-    return -1;
+    return thread_create_with_priority(name, entry, THREAD_PRIORITY_DEFAULT);
 }
 
 void thread_start(void)
 {
-    struct thread *next = find_next_ready();
+    arch_irq_disable();
+    struct thread *next = ready_dequeue_highest();
 
     if (next == NULL) {
+        arch_irq_enable();
         kprintf("[thread] no runnable thread\n");
         for (;;) {
             arch_wfi();
         }
     }
 
-    current = next;
-    current_index = index_of(next);
     next->state = THREAD_RUNNING;
-
-    context_switch(&bootstrap_sp, next->sp);
+    need_resched = false;
+    switch_to(NULL, next);
 
     for (;;) {
         arch_wfi();
@@ -168,82 +254,95 @@ void thread_start(void)
 
 void thread_yield(void)
 {
-    uint64_t flags = arch_irq_save();
+    if (!blocking_allowed("thread_yield")) {
+        return;
+    }
+
+    irq_state_t state = irq_save();
     struct thread *prev = current;
 
     if (prev == NULL) {
-        arch_irq_restore(flags);
+        irq_restore(state);
         return;
     }
 
-    struct thread *next = find_next_ready();
-    if (next == NULL) {
-        arch_irq_restore(flags);
+    ready_enqueue(prev);
+    struct thread *next = ready_dequeue_highest();
+    if (next == NULL || next == prev) {
+        prev->state = THREAD_RUNNING;
+        need_resched = false;
+        irq_restore(state);
         return;
     }
 
-    prev->state = THREAD_READY;
     next->state = THREAD_RUNNING;
-    current = next;
-    current_index = index_of(next);
-
-    context_switch(&prev->sp, next->sp);
-    arch_irq_restore(flags);
+    need_resched = false;
+    switch_to(prev, next);
+    irq_restore(state);
 }
 
 /*
  * 定时器调度点，由 irq_dispatch() 在 gic_eoi() 之后调用。
  *
- * 每个 tick 先唤醒到期阻塞线程；到期事件可立即触发切换。否则每 25 tick
- * （250 ms）做一次 RR 决策：当前 RUNNING -> READY，按 TCB 顺序选下一个
- * READY -> RUNNING。被切出的线程保存的是 IRQ 嵌套上下文；恢复后继续完成
- * irq_entry 的现场恢复并 eret 回被中断代码。扫描最多 MAX_THREADS 个 TCB，
- * 开销有界；无其他 READY 线程时不切换。
+ * 每个 tick 先唤醒到期阻塞线程；ready_enqueue() 会把比当前线程更高优先级
+ * 的线程标记为 need_resched。只有需要抢占或同优先级时间片到期时才入队当前
+ * 线程并选择最高优先级 READY 线程，避免低优先级线程抢占高优先级线程。
  */
 void thread_tick(void)
 {
     uint64_t now = timer_get_ticks();
-    bool woke = wake_expired(now);
-    struct thread *prev = current;
+    (void)wake_expired(now);
 
+    struct thread *prev = current;
     if (prev == NULL) {
         return;
     }
-    if (!woke && (now % THREAD_TIMESLICE_TICKS) != 0) {
+    if (!need_resched && (now % THREAD_TIMESLICE_TICKS) != 0) {
         return;
     }
 
-    struct thread *next = find_next_ready();
-    if (next == NULL) {
+    ready_enqueue(prev);
+    struct thread *next = ready_dequeue_highest();
+    if (next == NULL || next == prev) {
+        prev->state = THREAD_RUNNING;
+        need_resched = false;
         return;
     }
 
-    prev->state = THREAD_READY;
     next->state = THREAD_RUNNING;
-    current = next;
-    current_index = index_of(next);
+    need_resched = false;
 
-    context_switch(&prev->sp, next->sp);
+    if (next->priority < prev->priority) {
+        kprintf("[sched] preempt: %s(p=%u) -> %s(p=%u) at tick=%llu\n",
+                prev->name, (unsigned)prev->priority,
+                next->name, (unsigned)next->priority,
+                (unsigned long long)now);
+    }
+
+    switch_to(prev, next);
 }
 
 void os_delay(uint64_t ticks)
 {
-    uint64_t flags = arch_irq_save();
-    struct thread *prev = current;
-
-    if (prev == NULL) {
-        arch_irq_restore(flags);
+    if (!blocking_allowed("os_delay")) {
         return;
     }
     if (ticks == 0) {
-        arch_irq_restore(flags);
         thread_yield();
         return;
     }
 
-    struct thread *next = find_next_ready();
+    irq_state_t state = irq_save();
+    struct thread *prev = current;
+
+    if (prev == NULL) {
+        irq_restore(state);
+        return;
+    }
+
+    struct thread *next = ready_dequeue_highest();
     if (next == NULL) {
-        arch_irq_restore(flags);
+        irq_restore(state);
         return;
     }
 
@@ -252,11 +351,9 @@ void os_delay(uint64_t ticks)
     delay_insert(prev);
 
     next->state = THREAD_RUNNING;
-    current = next;
-    current_index = index_of(next);
-
-    context_switch(&prev->sp, next->sp);
-    arch_irq_restore(flags);
+    need_resched = false;
+    switch_to(prev, next);
+    irq_restore(state);
 }
 
 void os_sleep(uint64_t ticks)
@@ -266,7 +363,13 @@ void os_sleep(uint64_t ticks)
 
 void thread_exit(void)
 {
-    uint64_t flags = arch_irq_save();
+    if (!blocking_allowed("thread_exit")) {
+        for (;;) {
+            arch_wfi();
+        }
+    }
+
+    irq_state_t state = irq_save();
     struct thread *prev = current;
 
     if (prev != NULL) {
@@ -277,23 +380,20 @@ void thread_exit(void)
         prev->used = 0;
     }
 
-    struct thread *next = find_next_ready();
+    struct thread *next = ready_dequeue_highest();
     if (next == NULL) {
-        arch_irq_restore(flags);
+        irq_restore(state);
+        current = NULL;
         for (;;) {
             arch_wfi();
         }
     }
 
-    current = next;
-    current_index = index_of(next);
     next->state = THREAD_RUNNING;
+    need_resched = false;
+    switch_to(prev, next);
 
-    if (prev != NULL) {
-        context_switch(&prev->sp, next->sp);
-    }
-
-    arch_irq_restore(flags);
+    irq_restore(state);
     for (;;) {
         arch_wfi();
     }
