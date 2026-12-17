@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.20)
 
 set(ARCH "aarch64" CACHE STRING "Target architecture (arch/<ARCH>)")
 set(BOARD "qemu_virt" CACHE STRING "Target board (bsp/<BOARD>)")
+option(MINI_OS_MMU_EXPERIMENT "Enable Stage 11 AArch64 identity-map experiment" OFF)
 
 set(ARCH_DIR ${CMAKE_CURRENT_SOURCE_DIR}/arch/${ARCH})
 set(BOARD_DIR ${CMAKE_CURRENT_SOURCE_DIR}/bsp/${BOARD})
@@ -39,6 +40,7 @@ find_program(GDB_PROGRAM ${ARCH_GDB_PROGRAM}
     REQUIRED)
 
 message(STATUS "mini-os: ARCH=${ARCH}, BOARD=${BOARD}")
+message(STATUS "mini-os: MMU experiment=${MINI_OS_MMU_EXPERIMENT}")
 message(STATUS "mini-os: linker script=${BOARD_LINKER_SCRIPT}")
 
 add_executable(kernel.elf
@@ -51,6 +53,10 @@ target_include_directories(kernel.elf PRIVATE
     ${ARCH_INCLUDE_DIRS}
     ${BOARD_INCLUDE_DIRS}
     ${KERNEL_INCLUDE_DIRS}
+)
+
+target_compile_definitions(kernel.elf PRIVATE
+    MINI_OS_MMU_EXPERIMENT=$<BOOL:${MINI_OS_MMU_EXPERIMENT}>
 )
 
 target_compile_options(kernel.elf PRIVATE

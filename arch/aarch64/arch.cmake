@@ -5,6 +5,7 @@ set(ARCH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/context.S
     ${CMAKE_CURRENT_LIST_DIR}/irq.c
     ${CMAKE_CURRENT_LIST_DIR}/trap.c
+    ${CMAKE_CURRENT_LIST_DIR}/mmu.c
 )
 
 set(ARCH_INCLUDE_DIRS
