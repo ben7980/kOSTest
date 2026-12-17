@@ -1,10 +1,13 @@
 set(KERNEL_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/event.c
     ${CMAKE_CURRENT_LIST_DIR}/kernel.c
     ${CMAKE_CURRENT_LIST_DIR}/kprintf.c
+    ${CMAKE_CURRENT_LIST_DIR}/mailbox.c
     ${CMAKE_CURRENT_LIST_DIR}/msgq.c
     ${CMAKE_CURRENT_LIST_DIR}/pmm.c
     ${CMAKE_CURRENT_LIST_DIR}/sync.c
     ${CMAKE_CURRENT_LIST_DIR}/thread.c
+    ${CMAKE_CURRENT_LIST_DIR}/timer.c
     ${CMAKE_CURRENT_LIST_DIR}/trap.c
 )
 
