@@ -13,6 +13,14 @@
 #define THREAD_PRIORITY_DEFAULT 16
 #define THREAD_STACK_SIZE 0x4000UL
 #define THREAD_STACK_WORDS (THREAD_STACK_SIZE / sizeof(uint64_t))
+/* 栈底保留 2 个字作为 canary；可用栈从 guard 之后到栈顶。
+ * Reserve 2 bottom words as canary; usable stack spans from after the guard to top. */
+#define THREAD_STACK_GUARD_WORDS 2U
+#define THREAD_STACK_GUARD_BYTES (THREAD_STACK_GUARD_WORDS * 8U)
+#define THREAD_STACK_USABLE_BYTES (THREAD_STACK_SIZE - THREAD_STACK_GUARD_BYTES)
+#define THREAD_STACK_CANARY_LOW 0xC0DEC0DE5A5A5A5AULL
+#define THREAD_STACK_CANARY_HIGH 0x5A5A5A5A0DDC0FFEULL
+#define THREAD_STACK_FILL_PATTERN 0xA5A5A5A5A5A5A5A5ULL
 /* 100 Hz 定时器下 25 tick = 250 ms 时间片 */
 #define THREAD_TIMESLICE_TICKS 25
 
@@ -23,6 +31,7 @@ enum thread_state {
     THREAD_READY,
     THREAD_RUNNING,
     THREAD_BLOCKED,
+    THREAD_FAULTED,
 };
 
 struct thread {
@@ -37,6 +46,9 @@ struct thread {
     uint32_t irq_nest;
     enum thread_state state;
     int used;
+    uint64_t run_count;
+    uint64_t tick_count;
+    uint32_t stack_peak;
     struct thread *delay_next;
     struct thread *wait_next;
 };
@@ -48,6 +60,11 @@ struct thread_info {
     uint8_t priority;
     uint8_t base_priority;
     enum thread_state state;
+    uint64_t run_count;
+    uint64_t tick_count;
+    uint32_t stack_used;
+    uint32_t stack_peak;
+    bool canary_ok;
 };
 
 void thread_init(void);
@@ -77,5 +94,9 @@ bool thread_need_resched(void);
 void thread_irq_preempt(void);
 /* Copy used TCB metadata into caller buffer; returns count. / 将已使用 TCB 元数据复制到调用者缓冲区并返回数量。 */
 int thread_snapshot(struct thread_info *out, int max);
+/* Print per-thread scheduler counters, stack watermark, and canary state. / 打印各线程调度计数、栈水位与 canary 状态。 */
+void thread_diag_print(void);
+/* Selftest hook: corrupt the current thread's guard word. / 自检钩子：破坏当前线程的栈 guard 字。 */
+void thread_stack_corrupt_canary(void);
 
 #endif
