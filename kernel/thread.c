@@ -15,6 +15,13 @@ static uint64_t next_thread_id;
 static uint64_t *bootstrap_sp;
 static struct thread *delay_head;
 
+static void thread_idle_entry(void)
+{
+    for (;;) {
+        arch_wfi();
+    }
+}
+
 /* 每个优先级一条环形就绪队列；bitmap 的最低置位即最高优先级。 */
 static struct thread *ready_queues[THREAD_PRIORITY_LEVELS][MAX_THREADS];
 static uint8_t ready_head[THREAD_PRIORITY_LEVELS];
@@ -37,7 +44,7 @@ static void build_initial_context(struct thread *t)
     t->sp = sp;
 }
 
-static bool blocking_allowed(const char *name)
+bool thread_blocking_allowed(const char *name)
 {
     if (arch_irq_nest() != 0 || !arch_irq_enabled()) {
         kprintf("[irq] ERROR: %s called with IRQ disabled (nest=%u)\n",
@@ -60,6 +67,36 @@ static void ready_enqueue(struct thread *t)
 
     if (current != NULL && t != current && t->priority < current->priority) {
         need_resched = true;
+    }
+}
+
+static void ready_remove(struct thread *t)
+{
+    uint8_t priority = t->priority;
+    uint8_t count = ready_count[priority];
+
+    for (uint8_t n = 0; n < count; n++) {
+        uint8_t idx = (uint8_t)((ready_head[priority] + n) % MAX_THREADS);
+        if (ready_queues[priority][idx] != t) {
+            continue;
+        }
+
+        uint8_t tail = ready_tail[priority];
+        uint8_t cur = idx;
+        while ((uint8_t)((cur + 1U) % MAX_THREADS) != tail) {
+            uint8_t next = (uint8_t)((cur + 1U) % MAX_THREADS);
+            ready_queues[priority][cur] = ready_queues[priority][next];
+            cur = next;
+        }
+        ready_tail[priority] = (uint8_t)((tail + MAX_THREADS - 1U) % MAX_THREADS);
+        ready_queues[priority][ready_tail[priority]] = NULL;
+        ready_count[priority] = (uint8_t)(count - 1U);
+        if (ready_count[priority] == 0) {
+            ready_head[priority] = 0;
+            ready_tail[priority] = 0;
+            ready_bitmap &= ~(1U << priority);
+        }
+        return;
     }
 }
 
@@ -93,6 +130,64 @@ static void switch_to(struct thread *prev, struct thread *next)
     arch_irq_nest_set(next->irq_nest);
     current = next;
     context_switch(prev != NULL ? &prev->sp : &bootstrap_sp, next->sp);
+}
+
+bool thread_need_resched(void)
+{
+    return need_resched;
+}
+
+void thread_wake_locked(struct thread *t)
+{
+    if (t == NULL || t->state != THREAD_BLOCKED) {
+        return;
+    }
+    t->wait_next = NULL;
+    ready_enqueue(t);
+}
+
+bool thread_block_current_locked(void)
+{
+    struct thread *prev = current;
+
+    if (prev == NULL) {
+        return false;
+    }
+
+    prev->state = THREAD_BLOCKED;
+    struct thread *next = ready_dequeue_highest();
+    if (next == NULL) {
+        prev->state = THREAD_RUNNING;
+        return false;
+    }
+
+    next->state = THREAD_RUNNING;
+    need_resched = false;
+    switch_to(prev, next);
+    return true;
+}
+
+void thread_set_priority_locked(struct thread *t, uint8_t priority)
+{
+    if (t == NULL || !t->used || priority >= THREAD_PRIORITY_LEVELS ||
+        t->priority == priority) {
+        return;
+    }
+
+    if (t->state == THREAD_READY) {
+        ready_remove(t);
+        t->priority = priority;
+        ready_enqueue(t);
+        return;
+    }
+
+    t->priority = priority;
+    if (t == current && priority > 0) {
+        uint32_t higher_ready = ready_bitmap & ((1U << priority) - 1U);
+        if (higher_ready != 0) {
+            need_resched = true;
+        }
+    }
 }
 
 static void delay_insert(struct thread *t)
@@ -147,11 +242,13 @@ void thread_init(void)
         threads[i].entry = NULL;
         threads[i].id = 0;
         threads[i].wake_tick = 0;
+        threads[i].base_priority = THREAD_PRIORITY_DEFAULT;
         threads[i].priority = THREAD_PRIORITY_DEFAULT;
         threads[i].irq_nest = 0;
         threads[i].state = THREAD_UNUSED;
         threads[i].used = 0;
         threads[i].delay_next = NULL;
+        threads[i].wait_next = NULL;
     }
 
     for (int priority = 0; priority < THREAD_PRIORITY_LEVELS; priority++) {
@@ -168,6 +265,17 @@ void thread_init(void)
     delay_head = NULL;
     ready_bitmap = 0;
     need_resched = false;
+
+    struct thread *idle = &threads[0];
+    idle->name = "idle";
+    idle->entry = thread_idle_entry;
+    idle->id = next_thread_id++;
+    idle->base_priority = THREAD_PRIORITY_LOWEST;
+    idle->priority = THREAD_PRIORITY_LOWEST;
+    idle->state = THREAD_READY;
+    idle->used = 1;
+    build_initial_context(idle);
+    ready_enqueue(idle);
 }
 
 int thread_create_with_priority(const char *name, thread_entry_t entry, uint8_t priority)
@@ -196,11 +304,13 @@ int thread_create_with_priority(const char *name, thread_entry_t entry, uint8_t 
     t->entry = entry;
     t->id = next_thread_id++;
     t->wake_tick = 0;
+    t->base_priority = priority;
     t->priority = priority;
     t->irq_nest = 0;
     t->state = THREAD_READY;
     t->used = 1;
     t->delay_next = NULL;
+    t->wait_next = NULL;
     build_initial_context(t);
     ready_enqueue(t);
 
@@ -254,7 +364,7 @@ void thread_start(void)
 
 void thread_yield(void)
 {
-    if (!blocking_allowed("thread_yield")) {
+    if (!thread_blocking_allowed("thread_yield")) {
         return;
     }
 
@@ -324,7 +434,7 @@ void thread_tick(void)
 
 void os_delay(uint64_t ticks)
 {
-    if (!blocking_allowed("os_delay")) {
+    if (!thread_blocking_allowed("os_delay")) {
         return;
     }
     if (ticks == 0) {
@@ -363,7 +473,7 @@ void os_sleep(uint64_t ticks)
 
 void thread_exit(void)
 {
-    if (!blocking_allowed("thread_exit")) {
+    if (!thread_blocking_allowed("thread_exit")) {
         for (;;) {
             arch_wfi();
         }

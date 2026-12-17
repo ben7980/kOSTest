@@ -1,9 +1,12 @@
 #ifndef MINI_OS_KERNEL_THREAD_H
 #define MINI_OS_KERNEL_THREAD_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
+/* 4 TCBs: 1 built-in idle + up to 3 user threads. / 4 个 TCB：1 个内建 idle + 最多 3 个用户线程。 */
 #define MAX_THREADS 4
+#define MAX_USER_THREADS (MAX_THREADS - 1)
 #define THREAD_PRIORITY_LEVELS 32
 #define THREAD_PRIORITY_HIGHEST 0
 #define THREAD_PRIORITY_LOWEST 31
@@ -29,11 +32,13 @@ struct thread {
     thread_entry_t entry;
     uint64_t id;
     uint64_t wake_tick;
+    uint8_t base_priority;
     uint8_t priority;
     uint32_t irq_nest;
     enum thread_state state;
     int used;
     struct thread *delay_next;
+    struct thread *wait_next;
 };
 
 void thread_init(void);
@@ -47,5 +52,15 @@ void os_delay(uint64_t ticks);
 void os_sleep(uint64_t ticks);
 
 struct thread *thread_current(void);
+
+/*
+ * Thread-context guard and locked scheduler helpers used by sync primitives.
+ * 线程上下文检查与供同步原语使用的关中断调度辅助接口。
+ */
+bool thread_blocking_allowed(const char *name);
+bool thread_block_current_locked(void);
+void thread_wake_locked(struct thread *t);
+void thread_set_priority_locked(struct thread *t, uint8_t priority);
+bool thread_need_resched(void);
 
 #endif
