@@ -15,6 +15,9 @@ static uint64_t next_thread_id;
 static uint64_t *bootstrap_sp;
 static struct thread *delay_head;
 
+static void delay_insert(struct thread *t);
+static void delay_remove(struct thread *t);
+
 static void thread_idle_entry(void)
 {
     for (;;) {
@@ -139,7 +142,11 @@ bool thread_need_resched(void)
 
 void thread_wake_locked(struct thread *t)
 {
-    if (t == NULL || t->state != THREAD_BLOCKED) {
+    if (t == NULL) {
+        return;
+    }
+    delay_remove(t);
+    if (t->state != THREAD_BLOCKED) {
         return;
     }
     t->wait_next = NULL;
@@ -148,6 +155,11 @@ void thread_wake_locked(struct thread *t)
 
 bool thread_block_current_locked(void)
 {
+    return thread_block_current_locked_timed(0);
+}
+
+bool thread_block_current_locked_timed(uint32_t timeout_ticks)
+{
     struct thread *prev = current;
 
     if (prev == NULL) {
@@ -155,8 +167,16 @@ bool thread_block_current_locked(void)
     }
 
     prev->state = THREAD_BLOCKED;
+    if (timeout_ticks > 0) {
+        prev->wake_tick = timer_get_ticks() + timeout_ticks;
+        delay_insert(prev);
+    }
+
     struct thread *next = ready_dequeue_highest();
     if (next == NULL) {
+        if (timeout_ticks > 0) {
+            delay_remove(prev);
+        }
         prev->state = THREAD_RUNNING;
         return false;
     }
@@ -391,23 +411,11 @@ void thread_yield(void)
     irq_restore(state);
 }
 
-/*
- * 定时器调度点，由 irq_dispatch() 在 gic_eoi() 之后调用。
- *
- * 每个 tick 先唤醒到期阻塞线程；ready_enqueue() 会把比当前线程更高优先级
- * 的线程标记为 need_resched。只有需要抢占或同优先级时间片到期时才入队当前
- * 线程并选择最高优先级 READY 线程，避免低优先级线程抢占高优先级线程。
- */
-void thread_tick(void)
+static void reschedule_current(void)
 {
-    uint64_t now = timer_get_ticks();
-    (void)wake_expired(now);
-
     struct thread *prev = current;
     if (prev == NULL) {
-        return;
-    }
-    if (!need_resched && (now % THREAD_TIMESLICE_TICKS) != 0) {
+        need_resched = false;
         return;
     }
 
@@ -426,10 +434,49 @@ void thread_tick(void)
         kprintf("[sched] preempt: %s(p=%u) -> %s(p=%u) at tick=%llu\n",
                 prev->name, (unsigned)prev->priority,
                 next->name, (unsigned)next->priority,
-                (unsigned long long)now);
+                (unsigned long long)timer_get_ticks());
     }
 
     switch_to(prev, next);
+}
+
+/*
+ * 定时器调度点，由 irq_dispatch() 在 gic_eoi() 之后调用。
+ * Timer scheduling point called by irq_dispatch() after gic_eoi().
+ *
+ * 每个 tick 先唤醒到期阻塞线程；ready_enqueue() 会把比当前线程更高优先级
+ * 的线程标记为 need_resched。只有需要抢占或同优先级时间片到期时才入队当前
+ * 线程并选择最高优先级 READY 线程，避免低优先级线程抢占高优先级线程。
+ * Each tick wakes expired blockers; ready_enqueue() marks need_resched for a
+ * higher-priority thread. Only a preemption request or same-priority timeslice
+ * expiry requeues the current thread and selects the highest-priority READY thread.
+ */
+void thread_tick(void)
+{
+    uint64_t now = timer_get_ticks();
+    (void)wake_expired(now);
+
+    if (current == NULL) {
+        return;
+    }
+    if (!need_resched && (now % THREAD_TIMESLICE_TICKS) != 0) {
+        return;
+    }
+
+    reschedule_current();
+}
+
+/*
+ * UART 等非定时器 IRQ 的退出调度点：只有 ISR 唤醒更高优先级任务时才切出。
+ * Post-EOI scheduling point for non-timer IRQs such as UART; switch only when
+ * the ISR woke a higher-priority task or requested rescheduling.
+ */
+void thread_irq_preempt(void)
+{
+    if (current == NULL || !need_resched) {
+        return;
+    }
+    reschedule_current();
 }
 
 void os_delay(uint64_t ticks)
@@ -512,4 +559,27 @@ void thread_exit(void)
 struct thread *thread_current(void)
 {
     return current;
+}
+
+int thread_snapshot(struct thread_info *out, int max)
+{
+    if (out == NULL || max <= 0) {
+        return 0;
+    }
+
+    irq_state_t state = irq_save();
+    int count = 0;
+    for (int i = 0; i < MAX_THREADS && count < max; i++) {
+        if (!threads[i].used) {
+            continue;
+        }
+        out[count].name = threads[i].name;
+        out[count].id = threads[i].id;
+        out[count].priority = threads[i].priority;
+        out[count].base_priority = threads[i].base_priority;
+        out[count].state = threads[i].state;
+        count++;
+    }
+    irq_restore(state);
+    return count;
 }

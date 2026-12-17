@@ -41,6 +41,15 @@ struct thread {
     struct thread *wait_next;
 };
 
+/* Snapshot record for ps and diagnostics. / 供 ps 与诊断使用的线程快照记录。 */
+struct thread_info {
+    const char *name;
+    uint64_t id;
+    uint8_t priority;
+    uint8_t base_priority;
+    enum thread_state state;
+};
+
 void thread_init(void);
 int thread_create(const char *name, thread_entry_t entry);
 int thread_create_with_priority(const char *name, thread_entry_t entry, uint8_t priority);
@@ -59,8 +68,14 @@ struct thread *thread_current(void);
  */
 bool thread_blocking_allowed(const char *name);
 bool thread_block_current_locked(void);
+/* Block current with optional tick timeout (0 = forever); lock held. / 在持锁状态下阻塞当前线程，可选 tick 超时（0 为永久）。 */
+bool thread_block_current_locked_timed(uint32_t timeout_ticks);
 void thread_wake_locked(struct thread *t);
 void thread_set_priority_locked(struct thread *t, uint8_t priority);
 bool thread_need_resched(void);
+/* Run scheduling check after IRQ EOI; IRQ context only. / 在 IRQ EOI 后执行调度检查，仅限 IRQ 上下文。 */
+void thread_irq_preempt(void);
+/* Copy used TCB metadata into caller buffer; returns count. / 将已使用 TCB 元数据复制到调用者缓冲区并返回数量。 */
+int thread_snapshot(struct thread_info *out, int max);
 
 #endif
