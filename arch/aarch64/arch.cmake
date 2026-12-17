@@ -3,6 +3,7 @@ set(ARCH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/boot.S
     ${CMAKE_CURRENT_LIST_DIR}/vectors.S
     ${CMAKE_CURRENT_LIST_DIR}/context.S
+    ${CMAKE_CURRENT_LIST_DIR}/irq.c
     ${CMAKE_CURRENT_LIST_DIR}/trap.c
 )
 
