@@ -1,6 +1,7 @@
 set(KERNEL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/kernel.c
     ${CMAKE_CURRENT_LIST_DIR}/kprintf.c
+    ${CMAKE_CURRENT_LIST_DIR}/msgq.c
     ${CMAKE_CURRENT_LIST_DIR}/pmm.c
     ${CMAKE_CURRENT_LIST_DIR}/sync.c
     ${CMAKE_CURRENT_LIST_DIR}/thread.c
