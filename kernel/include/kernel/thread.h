@@ -4,8 +4,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* 4 TCBs: 1 built-in idle + up to 3 user threads. / 4 个 TCB：1 个内建 idle + 最多 3 个用户线程。 */
-#define MAX_THREADS 4
+/* 7 TCBs: 1 built-in idle + up to 6 user threads. / 7 个 TCB：1 个内建 idle + 最多 6 个用户线程。 */
+#define MAX_THREADS 7
 #define MAX_USER_THREADS (MAX_THREADS - 1)
 #define THREAD_PRIORITY_LEVELS 32
 #define THREAD_PRIORITY_HIGHEST 0
