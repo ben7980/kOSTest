@@ -4,10 +4,13 @@
 #include "bsp/board.h"
 #include "bsp/gic.h"
 #include "bsp/timer.h"
+#include "bsp/uart.h"
 
 #define GICD_CTLR        (*(volatile uint32_t *)(BOARD_GICD_BASE + 0x000))
 #define GICD_ISENABLER0  (*(volatile uint32_t *)(BOARD_GICD_BASE + 0x100))
+#define GICD_ISENABLER1  (*(volatile uint32_t *)(BOARD_GICD_BASE + 0x104))
 #define GICD_ICFGR1      (*(volatile uint32_t *)(BOARD_GICD_BASE + 0xC04))
+#define GICD_ICFGR2      (*(volatile uint32_t *)(BOARD_GICD_BASE + 0xC08))
 #define GICD_IPRIORITY   ((volatile uint8_t *)(BOARD_GICD_BASE + 0x400))
 
 #define GICC_CTLR        (*(volatile uint32_t *)(BOARD_GICC_BASE + 0x000))
@@ -17,10 +20,16 @@
 
 void gic_enable_irq(uint32_t intid)
 {
+    if (intid >= 1020) {
+        return;
+    }
+
+    volatile uint8_t *prio = GICD_IPRIORITY + intid;
+    *prio = 0x80;
     if (intid < 32) {
-        volatile uint8_t *prio = GICD_IPRIORITY + intid;
-        *prio = 0x80;
         GICD_ISENABLER0 = 1U << intid;
+    } else if (intid < 64) {
+        GICD_ISENABLER1 = 1U << (intid - 32U);
     }
 }
 
@@ -29,10 +38,13 @@ void gic_init(void)
     GICD_CTLR = 0;
     GICC_CTLR = 0;
 
-    /* 将定时器 PPI 30 配置为电平触发（ICFGR1 中 INTID 30 占 bit 29:28） */
+    /* 定时器 PPI30 与 UART0 SPI1（INTID33）均配置为电平触发。
+     * Timer PPI30 and UART0 SPI1 (INTID33) are both configured level-triggered. */
     GICD_ICFGR1 &= ~(3U << 28);
+    GICD_ICFGR2 &= ~(3U << 2);
 
     gic_enable_irq(IRQ_TIMER_PHYS);
+    gic_enable_irq(IRQ_UART0);
 
     GICD_CTLR = 1;
     GICC_PMR = 0xFF;
