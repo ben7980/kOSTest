@@ -7,6 +7,7 @@
 #include "bsp/uart.h"
 #include "kernel/kprintf.h"
 #include "kernel/thread.h"
+#include "kernel/timer.h"
 #include "kernel/trap.h"
 
 void irq_dispatch(struct trap_frame *tf)
@@ -29,6 +30,8 @@ void irq_dispatch(struct trap_frame *tf)
     gic_eoi(intid);
 
     if (intid == IRQ_TIMER_PHYS) {
+        /* 先处理到期软件定时器，再进入调度 tick。 / Service due soft timers before scheduler tick. */
+        soft_timer_tick(timer_get_ticks());
         thread_tick();
     } else if (intid == IRQ_UART0) {
         /* UART ISR only wakes READY tasks; preemption happens after EOI.
