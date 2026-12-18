@@ -2,6 +2,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "arch/spinlock.h"
 #include "bsp/uart.h"
 #include "kernel/kprintf.h"
 
@@ -16,6 +17,8 @@
  */
 
 typedef void (*emit_fn)(void *ctx, char c);
+
+static struct spinlock console_lock = SPINLOCK_INITIALIZER;
 
 typedef struct {
     emit_fn emit;
@@ -279,9 +282,11 @@ static void buf_emit(void *ctx, char c)
 void kprintf(const char *fmt, ...)
 {
     va_list ap;
+    irq_state_t state = spin_lock_irqsave(&console_lock);
     va_start(ap, fmt);
     (void)kvformat(uart_emit, NULL, fmt, ap);
     va_end(ap);
+    spin_unlock_irqrestore(&console_lock, state);
 }
 
 int ksnprintf(char *buf, size_t size, const char *fmt, ...)

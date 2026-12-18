@@ -1,5 +1,6 @@
 #include <stdint.h>
 
+#include "arch/barrier.h"
 #include "arch/mmu.h"
 
 #define MMU_MAIR_ATTR0_NORMAL_WBWA 0xFFULL
@@ -87,6 +88,23 @@ static inline void mmu_sync_context(void)
 {
     __asm__ volatile("dsb ish\n\tisb" ::: "memory");
 }
+
+static void mmu_enable_static_map(void)
+{
+    mmu_tlb_invalidate_all();
+    mmu_write_mair_el1(MMU_MAIR_VALUE);
+    mmu_write_tcr_el1(MMU_TCR_VALUE);
+    mmu_write_ttbr0_el1((uint64_t)(uintptr_t)ttbr0_l1);
+    mmu_write_ttbr1_el1(0);
+    mmu_sync_context();
+    mmu_tlb_invalidate_all();
+
+    uint64_t sctlr = mmu_read_sctlr_el1();
+    sctlr &= ~MMU_SCTLR_WXN;
+    sctlr |= MMU_SCTLR_M | MMU_SCTLR_C | MMU_SCTLR_I;
+    mmu_write_sctlr_el1(sctlr);
+    mmu_sync_context();
+}
 #endif
 
 /*
@@ -109,19 +127,15 @@ void arch_mmu_init(void)
         ttbr0_l1[i] = 0;
     }
 
-    mmu_tlb_invalidate_all();
-    mmu_write_mair_el1(MMU_MAIR_VALUE);
-    mmu_write_tcr_el1(MMU_TCR_VALUE);
-    mmu_write_ttbr0_el1((uint64_t)(uintptr_t)ttbr0_l1);
-    mmu_write_ttbr1_el1(0);
-    mmu_sync_context();
-    mmu_tlb_invalidate_all();
+    mmu_enable_static_map();
+#endif
+}
 
-    uint64_t sctlr = mmu_read_sctlr_el1();
-    sctlr &= ~MMU_SCTLR_WXN;
-    sctlr |= MMU_SCTLR_M | MMU_SCTLR_C | MMU_SCTLR_I;
-    mmu_write_sctlr_el1(sctlr);
-    mmu_sync_context();
+void arch_mmu_init_secondary(void)
+{
+#if MINI_OS_MMU_EXPERIMENT
+    arch_dsb_sy();
+    mmu_enable_static_map();
 #endif
 }
 

@@ -2,13 +2,14 @@
 # 启动 QEMU（-s -S）并用 GDB 连接，断点停在 kmain
 set -euo pipefail
 
-KERNEL=${1:?usage: debug.sh <kernel.elf> <qemu> <gdb> <machine> <cpu> <memory> <arch>}
+KERNEL=${1:?usage: debug.sh <kernel.elf> <qemu> <gdb> <machine> <cpu> <memory> <smp> <arch>}
 QEMU=${2:?missing QEMU executable}
 GDB=${3:?missing GDB executable}
 QEMU_MACHINE=${4:?missing QEMU machine}
 QEMU_CPU=${5:?missing QEMU CPU}
 QEMU_MEMORY=${6:?missing QEMU memory size}
-GDB_ARCH=${7:?missing GDB architecture}
+QEMU_SMP=${7:?missing QEMU SMP CPU count}
+GDB_ARCH=${8:?missing GDB architecture}
 SRC_DIR=$(cd "$(dirname "$0")/.." && pwd)
 SERIAL_LOG="$(dirname "$KERNEL")/serial.log"
 
@@ -22,6 +23,7 @@ cleanup() {
 trap cleanup EXIT
 
 "${QEMU}" -machine "${QEMU_MACHINE}" -cpu "${QEMU_CPU}" -m "${QEMU_MEMORY}" \
+    -smp "${QEMU_SMP}" \
     -kernel "${KERNEL}" \
     -display none -monitor none \
     -serial file:"${SERIAL_LOG}" \

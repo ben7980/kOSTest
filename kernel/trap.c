@@ -6,6 +6,7 @@
 #include "bsp/timer.h"
 #include "bsp/uart.h"
 #include "kernel/kprintf.h"
+#include "kernel/smp.h"
 #include "kernel/thread.h"
 #include "kernel/timer.h"
 #include "kernel/trap.h"
@@ -16,6 +17,12 @@ void irq_dispatch(struct trap_frame *tf)
     uint32_t intid = gic_ack();
 
     if (intid >= 1020) {
+        return;
+    }
+
+    if (intid < 16U) {
+        smp_ipi_handler(intid);
+        gic_eoi(intid);
         return;
     }
 

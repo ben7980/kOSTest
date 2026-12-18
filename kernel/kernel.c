@@ -2,9 +2,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "arch/atomic.h"
 #include "arch/cpu.h"
 #include "arch/irq.h"
 #include "arch/mmu.h"
+#include "arch/spinlock.h"
 #include "arch/trap.h"
 #include "bsp/board.h"
 #include "bsp/timer.h"
@@ -14,21 +16,25 @@
 #include "kernel/mailbox.h"
 #include "kernel/msgq.h"
 #include "kernel/pmm.h"
+#include "kernel/smp.h"
 #include "kernel/sync.h"
 #include "kernel/thread.h"
 #include "kernel/timer.h"
 
 /*
- * mini-os 当前能力与性能概览（第 0~12 阶段）
- * mini-os current capabilities and performance overview (Stages 0-12)
+ * mini-os 当前能力与性能概览（第 0~13 阶段）
+ * mini-os current capabilities and performance overview (Stages 0-13)
  *
  * 运行环境与边界 / Runtime environment and boundaries
- * - AArch64 EL1h 裸机、单核、QEMU virt；C + 少量汇编，-ffreestanding，无 libc。
- *   AArch64 EL1h bare metal, single-core QEMU virt; C + small asm, -ffreestanding, no libc.
- * - 无用户态/系统调用、无 SMP；调度支持 32 级静态优先级；MMU 默认关闭，可通过
- *   MINI_OS_MMU_EXPERIMENT 构建选项启用 AArch64 恒等映射实验。
- *   No user mode/syscalls or SMP; 32 static scheduler priorities; MMU is off by default,
- *   with an opt-in AArch64 identity-map experiment via MINI_OS_MMU_EXPERIMENT.
+ * - AArch64 EL1h 裸机、QEMU virt；C + 少量汇编，-ffreestanding，无 libc。
+ *   AArch64 EL1h bare metal on QEMU virt; C + small asm, -ffreestanding, no libc.
+ * - 无用户态/系统调用；QEMU 默认 4 核启动，启动 CPU 运行调度器，从核接收 SGI
+ *   后执行共享 work 函数并回到 WFE 空闲循环（不做任务迁移）；32 级静态优先级；
+ *   MMU 默认关闭，可通过 MINI_OS_MMU_EXPERIMENT 启用恒等映射实验。
+ *   No user mode/syscalls; QEMU boots 4 CPUs by default, the boot CPU owns the scheduler,
+ *   and secondaries handle SGI work callbacks then return to a WFE idle loop (no task
+ *   migration); 32 static scheduler priorities; MMU is off by default with an opt-in
+ *   identity-map experiment via MINI_OS_MMU_EXPERIMENT.
  * - 当前演示选择“调度器 + 中断驱动命令行 + IPC”路线；UART RX 由中断接收并投递消息
  *   队列，另提供软件定时器、事件标志组和单槽邮箱。
  *   Demo follows the scheduler + interrupt-driven CLI + IPC path; UART RX feeds a message
@@ -39,19 +45,25 @@
  *   Boot: boot.S sets SP_EL1 and clears bss; 2 KiB aligned vector table; GDB symbols.
  * - 串口：PL011 UART0 115200 8N1；kprintf 轮询发送并支持常用格式；RX 中断经
  *   SPI1/INTID33，ISR 排空 FIFO 写入 64 字节消息队列，交互 shell 解析
- *   help/ps/diag/timers/ticks。
+ *   help/ps/diag/timers/ticks/smp。
  *   UART: PL011 UART0 115200 8N1; kprintf polls TX; RX IRQ via SPI1/INTID33 drains
- *   FIFO into a 64-byte message queue; interactive shell handles help/ps/diag/timers/ticks.
- * - 中断：GICv2 + Generic Timer PPI30（100 Hz）+ UART0 SPI1；IRQ 入口保存
- *   x0-x30/ELR/SPSR；arch_irq_save()/arch_irq_restore() 维护嵌套层数，阻塞接口
- *   拒绝关中断调用；IRQ 唤醒更高优先级线程时，EOI 后立即 thread_irq_preempt()。
- *   IRQ: GICv2 + Generic Timer PPI30 (100 Hz) + UART0 SPI1; IRQ entry saves
- *   x0-x30/ELR/SPSR; nested guards track depth and blocking APIs reject IRQ-off calls;
- *   if an IRQ wakes a higher-priority thread, thread_irq_preempt() switches after EOI.
+ *   FIFO into a 64-byte message queue; interactive shell handles
+ *   help/ps/diag/timers/ticks/smp.
+ * - 中断：GICv2 + Generic Timer PPI30（100 Hz）+ UART0 SPI1 + SGI 0~15；
+ *   IRQ 入口保存 x0-x30/ELR/SPSR；arch_irq_save()/arch_irq_restore() 维护每核
+ *   嵌套层数，阻塞接口拒绝关中断调用；IRQ 唤醒更高优先级线程时，EOI 后立即
+ *   thread_irq_preempt()；SGI 进入 smp_ipi_handler() 处理 ping/pong 与 work 唤醒。
+ *   IRQ: GICv2 + Generic Timer PPI30 (100 Hz) + UART0 SPI1 + SGI 0-15; IRQ entry
+ *   saves x0-x30/ELR/SPSR; UART0 SPI33 is explicitly targeted to boot CPU0 via
+ *   GICD_ITARGETSR[33]; nested guards are per-CPU and blocking APIs reject IRQ-off
+ *   calls; if an IRQ wakes a higher-priority thread, thread_irq_preempt() switches
+ *   after EOI; SGIs dispatch to smp_ipi_handler() for ping/pong and work wakeups.
  * - 内存：起始/大小/顶部预留由 BSP 的 BOARD_RAM_* 宏提供；4 KiB 页、位图 PMM；
- *   alloc/free 带范围、对齐、内核保留区和重复释放检查，启动时做 4 页自检。
+ *   alloc/free 带范围、对齐、内核保留区和重复释放检查，启动时做 4 页自检；
+ *   pmm_lock 保护位图、search_hint 与计数，多核并发分配不重叠。
  *   Memory: board RAM bounds come from BOARD_RAM_*; 4 KiB pages and bitmap PMM;
- *   alloc/free check range, alignment, reserved kernel area, and double-free; 4-page self-test.
+ *   alloc/free check range, alignment, reserved kernel area, and double-free; 4-page
+ *   self-test; pmm_lock protects bitmap, search_hint, and counters across CPUs.
  * - 线程：7 个 TCB = 1 个内建 idle + 最多 6 个用户线程，每个 16 KiB 独立内核栈；
  *   selftest/shell/worker/timer service/evt_high/evt_low 分工演示消息队列、IPC、UART
  *   回调与后台心跳；READY/RUNNING/BLOCKED/FAULTED 状态机，32 级优先级抢占 + 同优先级
@@ -59,8 +71,9 @@
  *   可立即抢占；新线程经 trampoline 启动，退出后自动切到下一个最高优先级 READY 线程；
  *   无就绪线程时 idle 执行 arch_wfi()，不忙等；每个栈底部保留 2 字 canary 与填充模式，
  *   tick/yield/reschedule 校验 canary 与 SP 范围，失败标记 FAULTED 并隔离且不再入队；
- *   thread_snapshot() 关 IRQ 复制元数据、run/tick 计数与栈水位/canary 状态供 ps/diag 使用；
- *   selftest 故意破坏 canary 验证告警与隔离，shell 继续运行。
+ *   thread_snapshot() 获取 sched_lock 并关本地 IRQ 复制元数据、run/tick 计数与
+ *   栈水位/canary 状态供 ps/diag 使用；current/need_resched/bootstrap_sp 已迁移到
+ *   每核 cpu_local；selftest 故意破坏 canary 验证告警与隔离，shell 继续运行。
  *   Threads: 7 TCBs = 1 built-in idle + up to 6 user threads, each with a 16 KiB stack;
  *   selftest/shell/worker/timer service/evt_high/evt_low demonstrate msgq, IPC, UART
  *   callback, and heartbeat; READY/RUNNING/BLOCKED/FAULTED state machine with 32-level
@@ -69,9 +82,10 @@
  *   exit switches to the highest READY thread; idle runs arch_wfi() when nothing else is
  *   ready; each stack reserves a 2-word canary and fill pattern; tick/yield/reschedule
  *   checks canary and SP bounds, marks failures FAULTED and isolates them from re-enqueue;
- *   thread_snapshot() copies metadata, run/tick counters, stack watermark, and canary state
- *   with IRQ off for ps/diag; selftest deliberately corrupts its canary to verify the
- *   warning and isolation while shell stays alive.
+ *   thread_snapshot() takes sched_lock with local IRQs masked and copies metadata, run/tick
+ *   counters, stack watermark, and canary state for ps/diag; current/need_resched/
+ *   bootstrap_sp live in per-CPU cpu_local; the selftest deliberately corrupts its canary
+ *   to verify the warning and isolation while the shell stays alive.
  * - MMU：默认关闭；-DMINI_OS_MMU_EXPERIMENT=ON 构建安装 4 KiB 对齐静态 L1 恒等表，
  *   映射两个 1 GiB block：低 1 GiB 为 Attr1 Device-nGnRnE（PXN/UXN），0x40000000
  *   起始窗口为 Attr0 Normal WBWA inner-shareable；配置 MAIR/TCR/TTBR0/TTBR1，
@@ -80,7 +94,23 @@
  *   identity table mapping two 1 GiB blocks: low 1 GiB is Attr1 Device-nGnRnE (PXN/UXN)
  *   and the 0x40000000 window is Attr0 Normal WBWA inner-shareable; programs
  *   MAIR/TCR/TTBR0/TTBR1, enables SCTLR_EL1.M/C/I, clears WXN; arch_mmu_init() is a no-op
- *   when disabled.
+ *   when disabled; secondaries call arch_mmu_init_secondary() to enable the same map.
+ * - SMP：ARCH_MAX_CPUS=8，QEMU DTB 声明 PSCI method=hvc，CPU_ON 启动 context_id=1..7
+ *   的从核；从核初始化 TPIDR_EL1 CPU-local、VBAR、MMU、banked GICv2 SGI 后置位
+ *   online mask 并进入 WFE 循环；asm spinlock 使用 LDXR/STXR acquire/release 与
+ *   WFE/SEV，smp_parallel_run() 通过 SGI 2 派发 work 并等待 done mask，SGI 0/1 验证
+ *   ping/pong；smp 自测并发验证互斥、PMM、快照与第 8 个软件定时器槽，`smp` 命令打印状态。
+ *   SMP: ARCH_MAX_CPUS=8; QEMU DTB declares PSCI method=hvc and CPU_ON starts secondaries
+ *   for context_id=1..7; each secondary initializes its TPIDR_EL1 CPU-local block, VBAR,
+ *   MMU, and banked GICv2 SGIs, sets its online bit, and enters a WFE loop; asm spinlocks
+ *   use LDXR/STXR acquire/release with WFE/SEV; smp_parallel_run() dispatches work via
+ *   SGI 2 and waits on a done mask; SGI 0/1 verify ping/pong; SMP self-tests concurrently
+ *   validate mutual exclusion, PMM, snapshots, and the 8th soft-timer slot; `smp` prints state.
+ * - 同步与 IPC 并发边界：sync/msgq/event/mailbox 仍以本地 IRQ 屏蔽保护状态，Stage 13
+ *   从核只运行不调用阻塞 IPC 的共享 work 函数；从核不运行调度器，不迁移线程。
+ *   Sync/IPC concurrency boundary: sync/msgq/event/mailbox still rely on local IRQ masking;
+ *   Stage 13 secondaries only run shared work functions that do not block on IPC; the
+ *   scheduler and thread migration remain boot-CPU only.
  * - 同步：计数/二值信号量、互斥锁、优先级继承（保存 base_priority）；等待队列阻塞
  *   而非自旋；sem_post_from_isr() 只维护计数/唤醒就绪线程，不阻塞、不让位。
  *   Sync: counting/binary semaphores, mutexes, and base_priority priority inheritance;
@@ -136,20 +166,20 @@
  *   FP/SIMD；核心切换约 18 条指令，适合当前不使用浮点的轻量内核线程。
  *   context_switch saves only x19-x30 (12 GPRs) + SP (96 B frame), no FP/SIMD; the core
  *   switch is about 18 instructions, suitable for lightweight non-FP kernel threads.
- * - kprintf 轮询发送且不关 IRQ；115200 下约 60 字符一行理论占用 ~5 ms，高优先级
- *   线程抢占时可能穿插其他线程日志，串口输出本身是阻塞的。
- *   kprintf is polled with IRQs enabled; a ~60-char line at 115200 takes ~5 ms, and
- *   preemption can interleave thread logs; the serial write itself is blocking.
+ * - kprintf 通过 console_lock（关本地 IRQ 获取）串行化轮询发送，避免多核/IRQ
+ *   插入导致输出行交错；115200 下单行阻塞时间仍约 ~5 ms。
+ *   kprintf serializes polled TX with console_lock (acquired with local IRQs masked)
+ *   so multi-core/IRQ output lines do not interleave; a line still blocks ~5 ms at 115200.
  *
  * 资源与复杂度 / Resources and complexity
- * - 默认构建内核镜像结束约 0x400383f0（~225 KiB）；PMM 可用 32512 页，启动后
- *   空闲 32455 页（约 126.8 MiB）；线程栈静态占 7 x 16 KiB = 112 KiB，UART RX
- *   队列静态缓冲 64 B。启用 MMU 实验后多出 4 KiB 对齐 L1 表与相关代码，观测为
- *   镜像结束约 0x4003b060（~236 KiB）、空闲 32452 页；数值随构建选项变化。
- *   Default image ends near 0x400383f0 (~225 KiB); PMM has 32512 usable pages and
- *   32455 free after boot (~126.8 MiB); static thread stacks use 7 x 16 KiB = 112 KiB
- *   and the UART RX queue buffer uses 64 B. The MMU experiment adds a 4 KiB-aligned L1
- *   table and code, observed ending near 0x4003b060 (~236 KiB) with 32452 free pages;
+ * - Stage 13 默认构建内核镜像结束约 0x4005ada0（~362 KiB）；PMM 可用 32512 页，
+ *   启动后空闲 32421 页（约 126.6 MiB）；静态线程栈 7 x 16 KiB = 112 KiB，从核
+ *   启动栈 8 x 16 KiB = 128 KiB，UART RX 队列静态缓冲 64 B。启用 MMU 实验后观测为
+ *   镜像结束约 0x4005d0a0（~372 KiB）、空闲 32418 页；数值随构建选项变化。
+ *   Stage 13 default image ends near 0x4005ada0 (~362 KiB); PMM has 32512 usable pages
+ *   and 32421 free after boot (~126.6 MiB); static thread stacks use 7 x 16 KiB = 112 KiB,
+ *   secondary boot stacks use 8 x 16 KiB = 128 KiB, and the UART RX buffer uses 64 B.
+ *   With the MMU experiment, image ends near 0x4005d0a0 (~372 KiB) with 32418 free pages;
  *   values vary with build options.
  * - alloc_page 为带 search_hint 的首次适配，空闲时接近 O(1)，最坏 O(32768)
  *   次位测试；free_page 为 O(1) 位清除；kprintf 为轮询发送，单行输出阻塞。
@@ -178,6 +208,12 @@
 #define STAGE12_TRACE_DONE_LOW (1U << 2)
 #define STAGE12_TRACE_MASK (STAGE12_TRACE_DONE_HIGH | STAGE12_TRACE_DONE_LOW)
 #define STAGE12_PARK_BIT (1U << 0)
+
+#define STAGE13_BARRIER_TIMEOUT_MS 500U
+#define STAGE13_LOCK_ITERS 48U
+#define STAGE13_PMM_ITERS 8U
+#define STAGE13_SNAPSHOT_ITERS 12U
+#define STAGE13_TIMER_ITERS 16U
 
 static uint8_t uart_rx_storage[UART_RX_QUEUE_CAPACITY];
 static struct msgq uart_rx_queue;
@@ -841,6 +877,383 @@ static bool stage12_mailbox_selftest(void)
     return ok && ptr_ok;
 }
 
+static uint64_t stage13_counter_now(void)
+{
+    uint64_t value;
+
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(value) :: "memory");
+    return value;
+}
+
+static uint64_t stage13_counter_hz(void)
+{
+    uint64_t value;
+
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(value) :: "memory");
+    return value != 0 ? value : 62500000ULL;
+}
+
+static uint64_t stage13_deadline_ms(uint32_t ms)
+{
+    return stage13_counter_now() +
+           stage13_counter_hz() * (uint64_t)ms / 1000ULL;
+}
+
+static void stage13_relax(void)
+{
+    __asm__ volatile("yield" ::: "memory");
+}
+
+static void stage13_mark_error(volatile uint32_t *errors)
+{
+    (void)arch_atomic_fetch_add_u32(errors, 1U);
+}
+
+static bool stage13_barrier_wait(volatile uint32_t *arrived, uint32_t participants)
+{
+    if (participants <= 1U) {
+        return true;
+    }
+
+    (void)arch_atomic_fetch_add_u32(arrived, 1U);
+    uint64_t deadline = stage13_deadline_ms(STAGE13_BARRIER_TIMEOUT_MS);
+    while (arch_atomic_load_acquire_u32(arrived) < participants) {
+        if (stage13_counter_now() >= deadline) {
+            return false;
+        }
+        stage13_relax();
+    }
+    return true;
+}
+
+struct stage13_lock_ctx {
+    struct spinlock lock;
+    uint32_t participants;
+    uint32_t iterations;
+    volatile uint32_t arrived;
+    volatile uint32_t inside;
+    volatile uint32_t shared_counter;
+    volatile uint32_t errors;
+};
+
+static void stage13_lock_worker(void *arg)
+{
+    struct stage13_lock_ctx *ctx = (struct stage13_lock_ctx *)arg;
+
+    if (!stage13_barrier_wait(&ctx->arrived, ctx->participants)) {
+        stage13_mark_error(&ctx->errors);
+        return;
+    }
+
+    for (uint32_t i = 0; i < ctx->iterations; i++) {
+        irq_state_t state = spin_lock_irqsave(&ctx->lock);
+
+        if (arch_irq_enabled() || arch_irq_nest() == 0U) {
+            stage13_mark_error(&ctx->errors);
+        }
+        if (ctx->inside != 0U) {
+            stage13_mark_error(&ctx->errors);
+        }
+        ctx->inside = 1U;
+        for (volatile uint32_t spin = 0; spin < 64U; spin++) {
+        }
+        ctx->shared_counter++;
+        ctx->inside = 0U;
+
+        spin_unlock_irqrestore(&ctx->lock, state);
+    }
+}
+
+struct stage13_pmm_ctx {
+    uint32_t participants;
+    volatile uint32_t start_arrived;
+    volatile uint32_t held_arrived;
+    volatile uint32_t errors;
+    void *pages[ARCH_MAX_CPUS];
+};
+
+static void stage13_pmm_worker(void *arg)
+{
+    struct stage13_pmm_ctx *ctx = (struct stage13_pmm_ctx *)arg;
+    uint32_t id = arch_cpu_id();
+
+    if (id >= ARCH_MAX_CPUS) {
+        stage13_mark_error(&ctx->errors);
+        return;
+    }
+    if (!stage13_barrier_wait(&ctx->start_arrived, ctx->participants)) {
+        stage13_mark_error(&ctx->errors);
+        return;
+    }
+
+    void *page = alloc_page();
+    ctx->pages[id] = page;
+    if (page == NULL) {
+        stage13_mark_error(&ctx->errors);
+    } else {
+        if (((uintptr_t)page & (PAGE_SIZE - 1UL)) != 0 ||
+            (uintptr_t)page < pmm_kernel_end()) {
+            stage13_mark_error(&ctx->errors);
+        }
+        volatile uint8_t *p = (volatile uint8_t *)page;
+        uint8_t seed = (uint8_t)(0x40U + (uint8_t)(id * 17U));
+        for (size_t i = 0; i < PAGE_SIZE; i++) {
+            p[i] = (uint8_t)(seed + (uint8_t)(i * 7U));
+        }
+    }
+
+    if (!stage13_barrier_wait(&ctx->held_arrived, ctx->participants)) {
+        stage13_mark_error(&ctx->errors);
+    }
+
+    if (page != NULL) {
+        volatile uint8_t *p = (volatile uint8_t *)page;
+        uint8_t seed = (uint8_t)(0x40U + (uint8_t)(id * 17U));
+        for (size_t i = 0; i < PAGE_SIZE; i++) {
+            if (p[i] != (uint8_t)(seed + (uint8_t)(i * 7U))) {
+                stage13_mark_error(&ctx->errors);
+                break;
+            }
+        }
+        for (uint32_t other = 0; other < ARCH_MAX_CPUS; other++) {
+            if (other != id && ctx->pages[other] != NULL &&
+                pages_overlap(page, ctx->pages[other])) {
+                stage13_mark_error(&ctx->errors);
+            }
+        }
+        free_page(page);
+    }
+
+    for (uint32_t i = 0; i < STAGE13_PMM_ITERS; i++) {
+        void *p = alloc_page();
+        if (p == NULL) {
+            stage13_mark_error(&ctx->errors);
+            continue;
+        }
+        if (((uintptr_t)p & (PAGE_SIZE - 1UL)) != 0 ||
+            (uintptr_t)p < pmm_kernel_end()) {
+            stage13_mark_error(&ctx->errors);
+            continue;
+        }
+        free_page(p);
+    }
+}
+
+struct stage13_snapshot_ctx {
+    uint32_t participants;
+    uint32_t iterations;
+    uint32_t expected_mask;
+    volatile uint32_t arrived;
+    volatile uint32_t errors;
+    volatile uint32_t seen_mask;
+    volatile uint32_t cpu_ids[ARCH_MAX_CPUS];
+    volatile uint32_t mmu_on[ARCH_MAX_CPUS];
+    volatile uint32_t snapshots;
+};
+
+static void stage13_snapshot_worker(void *arg)
+{
+    struct stage13_snapshot_ctx *ctx = (struct stage13_snapshot_ctx *)arg;
+    uint32_t id = arch_cpu_id();
+    bool valid = id < ARCH_MAX_CPUS;
+
+    if (!valid) {
+        stage13_mark_error(&ctx->errors);
+    }
+    if (!stage13_barrier_wait(&ctx->arrived, ctx->participants)) {
+        stage13_mark_error(&ctx->errors);
+        return;
+    }
+    if (valid) {
+        ctx->cpu_ids[id] = id;
+        ctx->mmu_on[id] = arch_mmu_enabled() ? 1U : 0U;
+        (void)arch_atomic_fetch_or_u32(&ctx->seen_mask, 1U << id);
+    }
+
+    for (uint32_t i = 0; i < ctx->iterations; i++) {
+        struct thread_info infos[MAX_THREADS];
+        int count = thread_snapshot(infos, MAX_THREADS);
+        if (count <= 0 || count > MAX_THREADS) {
+            stage13_mark_error(&ctx->errors);
+        } else {
+            (void)arch_atomic_fetch_add_u32(&ctx->snapshots, 1U);
+        }
+    }
+}
+
+struct stage13_timer_ctx {
+    int timer_id;
+    uint32_t participants;
+    uint32_t iterations;
+    struct event_group fired;
+    volatile uint32_t arrived;
+    volatile uint32_t errors;
+    volatile uint32_t callbacks;
+};
+
+static void stage13_timer_cb(void *arg)
+{
+    struct stage13_timer_ctx *ctx = (struct stage13_timer_ctx *)arg;
+
+    (void)arch_atomic_fetch_add_u32(&ctx->callbacks, 1U);
+    event_group_set_from_isr(&ctx->fired, 1U);
+}
+
+static void stage13_timer_worker(void *arg)
+{
+    struct stage13_timer_ctx *ctx = (struct stage13_timer_ctx *)arg;
+
+    if (!stage13_barrier_wait(&ctx->arrived, ctx->participants)) {
+        stage13_mark_error(&ctx->errors);
+        return;
+    }
+
+    for (uint32_t i = 0; i < ctx->iterations; i++) {
+        if (!soft_timer_start(ctx->timer_id, 1000U, 0U)) {
+            stage13_mark_error(&ctx->errors);
+            break;
+        }
+        if (!soft_timer_stop(ctx->timer_id)) {
+            stage13_mark_error(&ctx->errors);
+            break;
+        }
+    }
+}
+
+static bool stage13_selftest(void)
+{
+    uint32_t online = smp_online_count();
+    uint32_t mask = smp_online_mask();
+    bool ok = true;
+
+    uint32_t sent = 0;
+    uint32_t pongs = 0;
+    bool ipi_ok = smp_ipi_ping_all(&sent, &pongs) &&
+                  online > 0U && sent == online - 1U && pongs == sent;
+    kprintf("[smp] IPI ping/pong self-test %s (online=%u sent=%u pong=%u)\n",
+            ipi_ok ? "PASSED" : "FAILED",
+            (unsigned)online, (unsigned)sent, (unsigned)pongs);
+    ok = ok && ipi_ok;
+
+    struct stage13_lock_ctx lock_ctx;
+    spin_lock_init(&lock_ctx.lock);
+    lock_ctx.participants = online;
+    lock_ctx.iterations = STAGE13_LOCK_ITERS;
+    lock_ctx.arrived = 0U;
+    lock_ctx.inside = 0U;
+    lock_ctx.shared_counter = 0U;
+    lock_ctx.errors = 0U;
+    uint32_t lock_participants = smp_parallel_run(stage13_lock_worker, &lock_ctx);
+    uint32_t lock_errors = arch_atomic_load_acquire_u32(&lock_ctx.errors);
+    uint32_t lock_expected = online * STAGE13_LOCK_ITERS;
+    bool lock_ok = lock_participants == online && lock_errors == 0U &&
+                   lock_ctx.shared_counter == lock_expected;
+    kprintf("[smp] spinlock IRQ-safe mutual-exclusion self-test %s (participants=%u/%u errors=%u counter=%u/%u)\n",
+            lock_ok ? "PASSED" : "FAILED",
+            (unsigned)lock_participants, (unsigned)online, (unsigned)lock_errors,
+            (unsigned)lock_ctx.shared_counter, (unsigned)lock_expected);
+    ok = ok && lock_ok;
+
+    struct stage13_pmm_ctx pmm_ctx;
+    pmm_ctx.participants = online;
+    pmm_ctx.start_arrived = 0U;
+    pmm_ctx.held_arrived = 0U;
+    pmm_ctx.errors = 0U;
+    for (uint32_t i = 0; i < ARCH_MAX_CPUS; i++) {
+        pmm_ctx.pages[i] = NULL;
+    }
+    uint64_t free_before = pmm_free_pages();
+    uint32_t pmm_participants = smp_parallel_run(stage13_pmm_worker, &pmm_ctx);
+    uint64_t free_after = pmm_free_pages();
+    uint32_t pmm_errors = arch_atomic_load_acquire_u32(&pmm_ctx.errors);
+    bool pmm_ok = pmm_participants == online && pmm_errors == 0U &&
+                  free_before == free_after;
+    kprintf("[smp] concurrent PMM alloc/free self-test %s (participants=%u/%u errors=%u free=%llu/%llu)\n",
+            pmm_ok ? "PASSED" : "FAILED",
+            (unsigned)pmm_participants, (unsigned)online, (unsigned)pmm_errors,
+            (unsigned long long)free_before, (unsigned long long)free_after);
+    ok = ok && pmm_ok;
+
+    struct stage13_snapshot_ctx snap_ctx;
+    snap_ctx.participants = online;
+    snap_ctx.iterations = STAGE13_SNAPSHOT_ITERS;
+    snap_ctx.expected_mask = mask;
+    snap_ctx.arrived = 0U;
+    snap_ctx.errors = 0U;
+    snap_ctx.seen_mask = 0U;
+    snap_ctx.snapshots = 0U;
+    for (uint32_t i = 0; i < ARCH_MAX_CPUS; i++) {
+        snap_ctx.cpu_ids[i] = 0U;
+        snap_ctx.mmu_on[i] = 0U;
+    }
+    uint32_t snap_participants = smp_parallel_run(stage13_snapshot_worker, &snap_ctx);
+    uint32_t snap_errors = arch_atomic_load_acquire_u32(&snap_ctx.errors);
+    uint32_t snap_seen = arch_atomic_load_acquire_u32(&snap_ctx.seen_mask);
+    uint32_t snap_count = arch_atomic_load_acquire_u32(&snap_ctx.snapshots);
+    uint32_t boot_mmu = arch_mmu_enabled() ? 1U : 0U;
+    bool snap_ok = snap_participants == online && snap_errors == 0U &&
+                   snap_seen == mask && snap_count == online * STAGE13_SNAPSHOT_ITERS;
+    for (uint32_t id = 0; id < ARCH_MAX_CPUS; id++) {
+        if ((mask & (1U << id)) == 0U) {
+            continue;
+        }
+        if (snap_ctx.cpu_ids[id] != id || snap_ctx.mmu_on[id] != boot_mmu) {
+            snap_ok = false;
+        }
+    }
+    kprintf("[smp] per-CPU snapshot/MMU identity self-test %s (participants=%u/%u seen=0x%x mask=0x%x snapshots=%u errors=%u mmu=%u)\n",
+            snap_ok ? "PASSED" : "FAILED",
+            (unsigned)snap_participants, (unsigned)online,
+            (unsigned)snap_seen, (unsigned)mask, (unsigned)snap_count,
+            (unsigned)snap_errors, (unsigned)boot_mmu);
+    ok = ok && snap_ok;
+
+    struct stage13_timer_ctx timer_ctx;
+    timer_ctx.timer_id = -1;
+    timer_ctx.participants = online;
+    timer_ctx.iterations = STAGE13_TIMER_ITERS;
+    timer_ctx.arrived = 0U;
+    timer_ctx.errors = 0U;
+    timer_ctx.callbacks = 0U;
+    event_group_init(&timer_ctx.fired);
+    int smp_timer_id = soft_timer_create("smp_timer", stage13_timer_cb, &timer_ctx,
+                                         SOFT_TIMER_CTX_SOFTIRQ);
+    bool timer_ok = smp_timer_id != SOFT_TIMER_ID_INVALID;
+    uint32_t timer_participants = 0;
+    uint32_t timer_errors = 0;
+    uint32_t early_callbacks = 0;
+    uint32_t timer_bits = 0;
+    uint64_t timer_elapsed = 0;
+    uint32_t timer_callbacks = 0;
+
+    if (timer_ok) {
+        timer_ctx.timer_id = smp_timer_id;
+        timer_participants = smp_parallel_run(stage13_timer_worker, &timer_ctx);
+        timer_errors = arch_atomic_load_acquire_u32(&timer_ctx.errors);
+        early_callbacks = arch_atomic_load_acquire_u32(&timer_ctx.callbacks);
+        (void)soft_timer_stop(smp_timer_id);
+
+        arch_atomic_store_release_u32(&timer_ctx.callbacks, 0U);
+        event_group_init(&timer_ctx.fired);
+        uint64_t timer_start = timer_get_ticks();
+        bool armed = soft_timer_start(smp_timer_id, 3U, 0U);
+        bool fired = event_group_wait(&timer_ctx.fired, 1U, true, true, 20U, &timer_bits) &&
+                     timer_bits == 1U;
+        timer_elapsed = timer_get_ticks() - timer_start;
+        (void)soft_timer_stop(smp_timer_id);
+        timer_callbacks = arch_atomic_load_acquire_u32(&timer_ctx.callbacks);
+        timer_ok = timer_participants == online && timer_errors == 0U &&
+                   early_callbacks == 0U && armed && fired &&
+                   timer_elapsed >= 3U && timer_callbacks == 1U;
+    }
+    kprintf("[smp] timer start/stop lock and final fire self-test %s (participants=%u/%u errors=%u early=%u fired=%u elapsed=%llu callbacks=%u)\n",
+            timer_ok ? "PASSED" : "FAILED",
+            (unsigned)timer_participants, (unsigned)online, (unsigned)timer_errors,
+            (unsigned)early_callbacks, (unsigned)timer_bits,
+            (unsigned long long)timer_elapsed, (unsigned)timer_callbacks);
+    return ok && timer_ok;
+}
+
 static void thread_msgq_test(void)
 {
     bool irq_ok = irq_nesting_selftest();
@@ -874,6 +1287,9 @@ static void thread_msgq_test(void)
     bool mailbox_ok = stage12_mailbox_selftest();
     kprintf("[stage12] soft timer/event flags/mailbox self-test %s\n",
             timer_ok && event_ok && mailbox_ok ? "PASSED" : "FAILED");
+    bool stage13_ok = stage13_selftest();
+    kprintf("[stage13] SMP bring-up/IPI/locking self-test %s\n",
+            stage13_ok ? "PASSED" : "FAILED");
     kprintf("[stack] selftest: corrupting canary to simulate stack overflow; expect FAULTED isolation\n");
     sem_post(&boot_test_done);
     thread_stack_corrupt_canary();
@@ -948,7 +1364,7 @@ static void shell_exec(char *line)
     }
 
     if (text_eq(cmd, "help")) {
-        kprintf("[shell] commands: help, ps, diag, timers, ticks\n");
+        kprintf("[shell] commands: help, ps, diag, timers, ticks, smp\n");
         return;
     }
 
@@ -984,6 +1400,11 @@ static void shell_exec(char *line)
         return;
     }
 
+    if (text_eq(cmd, "smp")) {
+        smp_diag_print();
+        return;
+    }
+
     if (text_eq(cmd, "ticks")) {
         uint64_t ticks = timer_get_ticks();
         uint64_t hz = timer_hz();
@@ -1003,7 +1424,7 @@ static void shell_exec(char *line)
 static void thread_shell(void)
 {
     sem_wait(&boot_test_done);
-    kprintf("[shell] Stage 12 shell ready (help, ps, diag, timers, ticks)\n");
+    kprintf("[shell] Stage 13 shell ready (help, ps, diag, timers, ticks, smp)\n");
     shell_prompt();
 
     char line[SHELL_LINE_MAX];
@@ -1063,11 +1484,13 @@ static void thread_worker(void)
 
 void kmain(void)
 {
+    arch_cpu_local_init(0);
     arch_trap_init();
     board_init();
     pmm_init();
     arch_mmu_init();
     thread_init();
+    uint32_t smp_cpus = smp_init();
 
     kprintf("\n");
     kprintf("[mini-os] Hello OS!\n");
@@ -1103,6 +1526,8 @@ void kmain(void)
     kprintf("[mini-os] Stage 10: UART RX IRQ, message queues, and interrupt-driven shell.\n");
     kprintf("[mini-os] Stage 11: stack canary guards, diagnostics, and MMU attribute hook.\n");
     kprintf("[mini-os] Stage 12: software timers, event flags, and mailboxes.\n");
+    kprintf("[mini-os] Stage 13: per-CPU state, spinlocks, PSCI CPU_ON, and SGIs (%u CPU online).\n",
+            (unsigned)smp_cpus);
 
     sem_init(&boot_test_done, 0);
     bool uart_q_ok = msgq_init(&uart_rx_queue, uart_rx_storage,
@@ -1126,10 +1551,10 @@ void kmain(void)
     int evt_high_id = thread_create_with_priority("evt_high", thread_evt_high, PRIORITY_EVT_HIGH);
     int evt_low_id = thread_create_with_priority("evt_low", thread_evt_low, PRIORITY_EVT_LOW);
     int worker_id = thread_create_with_priority("worker", thread_worker, PRIORITY_WORKER);
-    if (!stage12_ready || timer_id < 0 || !uart_q_ok || !msgq_ok ||
+    if (!stage12_ready || smp_cpus == 0U || timer_id < 0 || !uart_q_ok || !msgq_ok ||
         test_id < 0 || shell_id < 0 || evt_high_id < 0 || evt_low_id < 0 ||
         worker_id < 0) {
-        kprintf("[thread] ERROR: Stage 12 initialization failed\n");
+        kprintf("[thread] ERROR: Stage 13 initialization failed\n");
         for (;;) {
             arch_wfi();
         }
@@ -1153,7 +1578,7 @@ void kmain(void)
     uart_enable_rx_irq();
     kprintf("[uart] PL011 RX IRQ %u enabled; RX queue capacity %u\n",
             (unsigned)IRQ_UART0, (unsigned)UART_RX_QUEUE_CAPACITY);
-    kprintf("[thread] starting Stage 12 shell (Ctrl-A X to quit)\n");
+    kprintf("[thread] starting Stage 13 shell (Ctrl-A X to quit)\n");
 
     arch_irq_enable();
     thread_start();

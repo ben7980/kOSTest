@@ -2,6 +2,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "arch/spinlock.h"
 #include "bsp/board.h"
 #include "kernel/pmm.h"
 
@@ -21,6 +22,7 @@ static uint64_t first_usable_page;
 static uint64_t usable_page_count;
 static uint64_t free_page_count;
 static uint64_t search_hint;
+static struct spinlock pmm_lock = SPINLOCK_INITIALIZER;
 
 static bool bitmap_test(uint64_t page)
 {
@@ -46,6 +48,7 @@ void pmm_init(void)
 {
     uint64_t kernel_end = (uint64_t)__kernel_end;
 
+    spin_lock_init(&pmm_lock);
     first_usable_page = (align_up(kernel_end, PAGE_SIZE) - PHYS_RAM_START) / PAGE_SIZE;
     usable_page_count = (PHYS_RAM_SIZE - PMM_RESERVED_TOP) / PAGE_SIZE;
     search_hint = first_usable_page;
@@ -63,6 +66,7 @@ void pmm_init(void)
 
 void *alloc_page(void)
 {
+    irq_state_t state = spin_lock_irqsave(&pmm_lock);
     uint64_t page = search_hint;
     uint64_t found = usable_page_count;
 
@@ -83,6 +87,7 @@ void *alloc_page(void)
     }
 
     if (found == usable_page_count) {
+        spin_unlock_irqrestore(&pmm_lock, state);
         return NULL;
     }
 
@@ -90,6 +95,7 @@ void *alloc_page(void)
     free_page_count--;
     search_hint = found + 1UL;
 
+    spin_unlock_irqrestore(&pmm_lock, state);
     return (void *)(PHYS_RAM_START + found * PAGE_SIZE);
 }
 
@@ -104,8 +110,10 @@ void free_page(void *addr)
         return;
     }
 
+    irq_state_t state = spin_lock_irqsave(&pmm_lock);
     uint64_t page = (value - PHYS_RAM_START) / PAGE_SIZE;
     if (page < first_usable_page || !bitmap_test(page)) {
+        spin_unlock_irqrestore(&pmm_lock, state);
         return;
     }
 
@@ -114,6 +122,7 @@ void free_page(void *addr)
     if (page < search_hint) {
         search_hint = page;
     }
+    spin_unlock_irqrestore(&pmm_lock, state);
 }
 
 uint64_t pmm_ram_start(void) { return PHYS_RAM_START; }
@@ -121,4 +130,12 @@ uint64_t pmm_ram_end(void) { return PHYS_RAM_END; }
 uint64_t pmm_kernel_start(void) { return (uint64_t)__kernel_start; }
 uint64_t pmm_kernel_end(void) { return (uint64_t)__kernel_end; }
 uint64_t pmm_usable_pages(void) { return usable_page_count; }
-uint64_t pmm_free_pages(void) { return free_page_count; }
+
+uint64_t pmm_free_pages(void)
+{
+    irq_state_t state = spin_lock_irqsave(&pmm_lock);
+    uint64_t value = free_page_count;
+
+    spin_unlock_irqrestore(&pmm_lock, state);
+    return value;
+}

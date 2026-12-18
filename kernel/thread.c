@@ -5,16 +5,41 @@
 #include "arch/context.h"
 #include "arch/cpu.h"
 #include "arch/irq.h"
+#include "arch/spinlock.h"
 #include "bsp/timer.h"
 #include "kernel/kprintf.h"
 #include "kernel/thread.h"
 
 static struct thread threads[MAX_THREADS] __attribute__((aligned(16)));
-static struct thread *current;
+static struct spinlock sched_lock = SPINLOCK_INITIALIZER;
 static uint64_t next_thread_id;
-static uint64_t *bootstrap_sp;
 static struct thread *delay_head;
 static uint64_t stack_fault_count;
+
+static inline struct cpu_local *sched_cpu(void)
+{
+    return arch_cpu_local();
+}
+
+static inline struct thread *current_get(void)
+{
+    struct cpu_local *cpu = sched_cpu();
+    return cpu != NULL ? cpu->current : NULL;
+}
+
+static inline bool need_resched_get(void)
+{
+    struct cpu_local *cpu = sched_cpu();
+    return cpu != NULL && cpu->need_resched != 0U;
+}
+
+static inline void need_resched_set(bool value)
+{
+    struct cpu_local *cpu = sched_cpu();
+    if (cpu != NULL) {
+        cpu->need_resched = value ? 1U : 0U;
+    }
+}
 
 static void delay_insert(struct thread *t);
 static void delay_remove(struct thread *t);
@@ -32,7 +57,6 @@ static uint8_t ready_head[THREAD_PRIORITY_LEVELS];
 static uint8_t ready_tail[THREAD_PRIORITY_LEVELS];
 static uint8_t ready_count[THREAD_PRIORITY_LEVELS];
 static uint32_t ready_bitmap;
-static volatile bool need_resched;
 
 static void build_initial_context(struct thread *t)
 {
@@ -69,8 +93,8 @@ static void ready_enqueue(struct thread *t)
     ready_bitmap |= 1U << priority;
     t->state = THREAD_READY;
 
-    if (current != NULL && t != current && t->priority < current->priority) {
-        need_resched = true;
+    if (current_get() != NULL && t != current_get() && t->priority < current_get()->priority) {
+        need_resched_set(true);
     }
 }
 
@@ -166,7 +190,7 @@ static uintptr_t stack_pointer_now(void)
  */
 static bool stack_guard_ok_current_locked(const char *where)
 {
-    struct thread *t = current;
+    struct thread *t = current_get();
 
     if (t == NULL || !t->used) {
         return true;
@@ -213,20 +237,29 @@ static bool stack_guard_ok_current_locked(const char *where)
  * 当前 CPU 计数。这样协作式 yield 在 guard 内切出、稍后恢复时，仍能按原
  * token 准确执行最后一次 irq_restore()。
  */
+/*
+ * 调用者必须持有 sched_lock 且本核 IRQ 关闭；切换到 next 前释放锁，避免
+ * 新线程在同核 IRQ 中或从核快照时与我们持有的锁互相等待。
+ * Caller holds sched_lock with local IRQs disabled; unlock before switching so
+ * the next thread and secondary snapshots never block on a lock held across switch.
+ */
 static void switch_to(struct thread *prev, struct thread *next)
 {
+    struct cpu_local *cpu = sched_cpu();
+
     if (prev != NULL) {
         prev->irq_nest = arch_irq_nest();
     }
     arch_irq_nest_set(next->irq_nest);
-    current = next;
+    cpu->current = next;
     next->run_count++;
-    context_switch(prev != NULL ? &prev->sp : &bootstrap_sp, next->sp);
+    spin_unlock(&sched_lock);
+    context_switch(prev != NULL ? &prev->sp : &cpu->bootstrap_sp, next->sp);
 }
 
 bool thread_need_resched(void)
 {
-    return need_resched;
+    return need_resched_get();
 }
 
 void thread_wake_locked(struct thread *t)
@@ -234,12 +267,13 @@ void thread_wake_locked(struct thread *t)
     if (t == NULL) {
         return;
     }
+    irq_state_t state = spin_lock_irqsave(&sched_lock);
     delay_remove(t);
-    if (t->state != THREAD_BLOCKED) {
-        return;
+    if (t->state == THREAD_BLOCKED) {
+        t->wait_next = NULL;
+        ready_enqueue(t);
     }
-    t->wait_next = NULL;
-    ready_enqueue(t);
+    spin_unlock_irqrestore(&sched_lock, state);
 }
 
 bool thread_block_current_locked(void)
@@ -249,9 +283,12 @@ bool thread_block_current_locked(void)
 
 bool thread_block_current_locked_timed(uint32_t timeout_ticks)
 {
-    struct thread *prev = current;
+    spin_lock(&sched_lock);
+    struct cpu_local *cpu = sched_cpu();
+    struct thread *prev = cpu != NULL ? cpu->current : NULL;
 
     if (prev == NULL) {
+        spin_unlock(&sched_lock);
         return false;
     }
 
@@ -267,19 +304,26 @@ bool thread_block_current_locked_timed(uint32_t timeout_ticks)
             delay_remove(prev);
         }
         prev->state = THREAD_RUNNING;
+        spin_unlock(&sched_lock);
         return false;
     }
 
     next->state = THREAD_RUNNING;
-    need_resched = false;
+    need_resched_set(false);
     switch_to(prev, next);
     return true;
 }
 
 void thread_set_priority_locked(struct thread *t, uint8_t priority)
 {
-    if (t == NULL || !t->used || priority >= THREAD_PRIORITY_LEVELS ||
+    if (t == NULL) {
+        return;
+    }
+
+    irq_state_t state = spin_lock_irqsave(&sched_lock);
+    if (!t->used || priority >= THREAD_PRIORITY_LEVELS ||
         t->priority == priority) {
+        spin_unlock_irqrestore(&sched_lock, state);
         return;
     }
 
@@ -287,16 +331,18 @@ void thread_set_priority_locked(struct thread *t, uint8_t priority)
         ready_remove(t);
         t->priority = priority;
         ready_enqueue(t);
+        spin_unlock_irqrestore(&sched_lock, state);
         return;
     }
 
     t->priority = priority;
-    if (t == current && priority > 0) {
+    if (t == current_get() && priority > 0) {
         uint32_t higher_ready = ready_bitmap & ((1U << priority) - 1U);
         if (higher_ready != 0) {
-            need_resched = true;
+            need_resched_set(true);
         }
     }
+    spin_unlock_irqrestore(&sched_lock, state);
 }
 
 static void delay_insert(struct thread *t)
@@ -345,6 +391,15 @@ static bool wake_expired(uint64_t now)
 
 void thread_init(void)
 {
+    spin_lock_init(&sched_lock);
+    struct cpu_local *cpu = sched_cpu();
+    if (cpu != NULL) {
+        cpu->current = NULL;
+        cpu->bootstrap_sp = NULL;
+        cpu->need_resched = 0U;
+        cpu->irq_nest = 0U;
+    }
+
     for (int i = 0; i < MAX_THREADS; i++) {
         threads[i].sp = NULL;
         threads[i].name = NULL;
@@ -372,12 +427,10 @@ void thread_init(void)
         }
     }
 
-    current = NULL;
     next_thread_id = 1;
     delay_head = NULL;
     stack_fault_count = 0;
     ready_bitmap = 0;
-    need_resched = false;
 
     struct thread *idle = &threads[0];
     idle->name = "idle";
@@ -400,6 +453,7 @@ int thread_create_with_priority(const char *name, thread_entry_t entry, uint8_t 
 
     bool can_preempt = arch_irq_nest() == 0 && arch_irq_enabled();
     irq_state_t state = irq_save();
+    spin_lock(&sched_lock);
     struct thread *t = NULL;
 
     for (int i = 0; i < MAX_THREADS; i++) {
@@ -410,6 +464,7 @@ int thread_create_with_priority(const char *name, thread_entry_t entry, uint8_t 
     }
 
     if (t == NULL) {
+        spin_unlock(&sched_lock);
         irq_restore(state);
         return -1;
     }
@@ -432,11 +487,13 @@ int thread_create_with_priority(const char *name, thread_entry_t entry, uint8_t 
     build_initial_context(t);
     ready_enqueue(t);
 
-    bool preempt = current != NULL && priority < current->priority;
+    struct thread *cur = current_get();
+    bool preempt = cur != NULL && priority < cur->priority;
     uint64_t id = t->id;
     uint64_t stack_bottom = (uint64_t)(uintptr_t)t->stack;
     uint64_t stack_top = (uint64_t)(uintptr_t)(t->stack + THREAD_STACK_WORDS);
     uint64_t initial_sp = (uint64_t)(uintptr_t)t->sp;
+    spin_unlock(&sched_lock);
     irq_restore(state);
 
     kprintf("[thread] %s: priority=%u, stack 0x%llx - 0x%llx, initial sp=0x%llx\n",
@@ -461,9 +518,11 @@ int thread_create(const char *name, thread_entry_t entry)
 void thread_start(void)
 {
     arch_irq_disable();
+    spin_lock(&sched_lock);
     struct thread *next = ready_dequeue_highest();
 
     if (next == NULL) {
+        spin_unlock(&sched_lock);
         arch_irq_enable();
         kprintf("[thread] no runnable thread\n");
         for (;;) {
@@ -472,7 +531,7 @@ void thread_start(void)
     }
 
     next->state = THREAD_RUNNING;
-    need_resched = false;
+    need_resched_set(false);
     switch_to(NULL, next);
 
     for (;;) {
@@ -497,9 +556,11 @@ void thread_yield(void)
     }
 
     irq_state_t state = irq_save();
-    struct thread *prev = current;
+    spin_lock(&sched_lock);
+    struct thread *prev = current_get();
 
     if (prev == NULL) {
+        spin_unlock(&sched_lock);
         irq_restore(state);
         return;
     }
@@ -508,10 +569,11 @@ void thread_yield(void)
     if (!prev_ok) {
         struct thread *next = ready_dequeue_highest();
         if (next == NULL) {
+            spin_unlock(&sched_lock);
             halt_no_runnable(prev);
         }
         next->state = THREAD_RUNNING;
-        need_resched = false;
+        need_resched_set(false);
         switch_to(prev, next);
         irq_restore(state);
         return;
@@ -521,22 +583,24 @@ void thread_yield(void)
     struct thread *next = ready_dequeue_highest();
     if (next == NULL || next == prev) {
         prev->state = THREAD_RUNNING;
-        need_resched = false;
+        need_resched_set(false);
+        spin_unlock(&sched_lock);
         irq_restore(state);
         return;
     }
 
     next->state = THREAD_RUNNING;
-    need_resched = false;
+    need_resched_set(false);
     switch_to(prev, next);
     irq_restore(state);
 }
 
-static void reschedule_current(void)
+static void reschedule_current_locked(void)
 {
-    struct thread *prev = current;
+    struct thread *prev = current_get();
     if (prev == NULL) {
-        need_resched = false;
+        need_resched_set(false);
+        spin_unlock(&sched_lock);
         return;
     }
 
@@ -548,20 +612,23 @@ static void reschedule_current(void)
     struct thread *next = ready_dequeue_highest();
     if (next == NULL) {
         if (!prev_ok) {
+            spin_unlock(&sched_lock);
             halt_no_runnable(prev);
         }
         prev->state = THREAD_RUNNING;
-        need_resched = false;
+        need_resched_set(false);
+        spin_unlock(&sched_lock);
         return;
     }
     if (next == prev) {
         prev->state = THREAD_RUNNING;
-        need_resched = false;
+        need_resched_set(false);
+        spin_unlock(&sched_lock);
         return;
     }
 
     next->state = THREAD_RUNNING;
-    need_resched = false;
+    need_resched_set(false);
 
     if (next->priority < prev->priority) {
         kprintf("[sched] preempt: %s(p=%u) -> %s(p=%u) at tick=%llu\n",
@@ -587,21 +654,26 @@ static void reschedule_current(void)
 void thread_tick(void)
 {
     uint64_t now = timer_get_ticks();
+
+    spin_lock(&sched_lock);
     (void)wake_expired(now);
 
-    if (current == NULL) {
+    struct cpu_local *cpu = sched_cpu();
+    if (cpu == NULL || cpu->current == NULL) {
+        spin_unlock(&sched_lock);
         return;
     }
-    current->tick_count++;
+    cpu->current->tick_count++;
     if (!stack_guard_ok_current_locked("tick")) {
-        reschedule_current();
+        reschedule_current_locked();
         return;
     }
-    if (!need_resched && (now % THREAD_TIMESLICE_TICKS) != 0) {
+    if (!need_resched_get() && (now % THREAD_TIMESLICE_TICKS) != 0) {
+        spin_unlock(&sched_lock);
         return;
     }
 
-    reschedule_current();
+    reschedule_current_locked();
 }
 
 /*
@@ -611,10 +683,12 @@ void thread_tick(void)
  */
 void thread_irq_preempt(void)
 {
-    if (current == NULL || !need_resched) {
+    spin_lock(&sched_lock);
+    if (current_get() == NULL || !need_resched_get()) {
+        spin_unlock(&sched_lock);
         return;
     }
-    reschedule_current();
+    reschedule_current_locked();
 }
 
 void os_delay(uint64_t ticks)
@@ -628,15 +702,18 @@ void os_delay(uint64_t ticks)
     }
 
     irq_state_t state = irq_save();
-    struct thread *prev = current;
+    spin_lock(&sched_lock);
+    struct thread *prev = current_get();
 
     if (prev == NULL) {
+        spin_unlock(&sched_lock);
         irq_restore(state);
         return;
     }
 
     struct thread *next = ready_dequeue_highest();
     if (next == NULL) {
+        spin_unlock(&sched_lock);
         irq_restore(state);
         return;
     }
@@ -646,7 +723,7 @@ void os_delay(uint64_t ticks)
     delay_insert(prev);
 
     next->state = THREAD_RUNNING;
-    need_resched = false;
+    need_resched_set(false);
     switch_to(prev, next);
     irq_restore(state);
 }
@@ -665,7 +742,8 @@ void thread_exit(void)
     }
 
     irq_state_t state = irq_save();
-    struct thread *prev = current;
+    spin_lock(&sched_lock);
+    struct thread *prev = current_get();
 
     if (prev != NULL) {
         if (prev->state == THREAD_BLOCKED) {
@@ -677,15 +755,20 @@ void thread_exit(void)
 
     struct thread *next = ready_dequeue_highest();
     if (next == NULL) {
+        struct cpu_local *cpu = sched_cpu();
+        if (cpu != NULL) {
+            cpu->current = NULL;
+        }
+        need_resched_set(false);
+        spin_unlock(&sched_lock);
         irq_restore(state);
-        current = NULL;
         for (;;) {
             arch_wfi();
         }
     }
 
     next->state = THREAD_RUNNING;
-    need_resched = false;
+    need_resched_set(false);
     switch_to(prev, next);
 
     irq_restore(state);
@@ -696,7 +779,7 @@ void thread_exit(void)
 
 struct thread *thread_current(void)
 {
-    return current;
+    return current_get();
 }
 
 static const char *thread_state_name(enum thread_state state)
@@ -723,6 +806,7 @@ int thread_snapshot(struct thread_info *out, int max)
     }
 
     irq_state_t state = irq_save();
+    spin_lock(&sched_lock);
     int count = 0;
     for (int i = 0; i < MAX_THREADS && count < max; i++) {
         if (!threads[i].used) {
@@ -744,6 +828,7 @@ int thread_snapshot(struct thread_info *out, int max)
         out[count].canary_ok = stack_canary_ok(&threads[i]);
         count++;
     }
+    spin_unlock(&sched_lock);
     irq_restore(state);
     return count;
 }
@@ -751,9 +836,12 @@ int thread_snapshot(struct thread_info *out, int max)
 void thread_stack_corrupt_canary(void)
 {
     irq_state_t state = irq_save();
-    if (current != NULL && current->used) {
-        current->stack[0] ^= 0x1ULL;
+    spin_lock(&sched_lock);
+    struct thread *t = current_get();
+    if (t != NULL && t->used) {
+        t->stack[0] ^= 0x1ULL;
     }
+    spin_unlock(&sched_lock);
     irq_restore(state);
 }
 
@@ -762,9 +850,9 @@ void thread_diag_print(void)
     struct thread_info infos[MAX_THREADS];
     int count = thread_snapshot(infos, MAX_THREADS);
 
-    irq_state_t state = irq_save();
+    irq_state_t state = spin_lock_irqsave(&sched_lock);
     uint64_t faults = stack_fault_count;
-    irq_restore(state);
+    spin_unlock_irqrestore(&sched_lock, state);
 
     kprintf("[diag] stack faults=%llu usable=%lu B guard=%u B\n",
             (unsigned long long)faults,

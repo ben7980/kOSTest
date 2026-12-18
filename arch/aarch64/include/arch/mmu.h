@@ -12,5 +12,8 @@
  */
 void arch_mmu_init(void);
 bool arch_mmu_enabled(void);
+/* 从核启用与启动 CPU 相同的静态恒等映射（未开启实验时为空操作）。
+ * Enable the same static identity map on a secondary (no-op when experiment is off). */
+void arch_mmu_init_secondary(void);
 
 #endif

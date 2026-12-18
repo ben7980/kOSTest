@@ -5,6 +5,7 @@ set(KERNEL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/mailbox.c
     ${CMAKE_CURRENT_LIST_DIR}/msgq.c
     ${CMAKE_CURRENT_LIST_DIR}/pmm.c
+    ${CMAKE_CURRENT_LIST_DIR}/smp.c
     ${CMAKE_CURRENT_LIST_DIR}/sync.c
     ${CMAKE_CURRENT_LIST_DIR}/thread.c
     ${CMAKE_CURRENT_LIST_DIR}/timer.c

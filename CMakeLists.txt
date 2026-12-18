@@ -41,6 +41,7 @@ find_program(GDB_PROGRAM ${ARCH_GDB_PROGRAM}
 
 message(STATUS "mini-os: ARCH=${ARCH}, BOARD=${BOARD}")
 message(STATUS "mini-os: MMU experiment=${MINI_OS_MMU_EXPERIMENT}")
+message(STATUS "mini-os: QEMU SMP CPUs=${BOARD_QEMU_SMP}")
 message(STATUS "mini-os: linker script=${BOARD_LINKER_SCRIPT}")
 
 add_executable(kernel.elf
@@ -91,6 +92,7 @@ set(QEMU_COMMON
     -machine ${BOARD_QEMU_MACHINE}
     -cpu ${BOARD_QEMU_CPU}
     -m ${BOARD_QEMU_MEMORY}
+    -smp ${BOARD_QEMU_SMP}
     -kernel $<TARGET_FILE:kernel.elf>)
 
 # cmake --build build --target run
@@ -120,6 +122,7 @@ add_custom_target(debug
         "${BOARD_QEMU_MACHINE}"
         ${BOARD_QEMU_CPU}
         ${BOARD_QEMU_MEMORY}
+        ${BOARD_QEMU_SMP}
         ${ARCH}
     DEPENDS kernel.elf
     USES_TERMINAL

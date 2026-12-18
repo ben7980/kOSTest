@@ -1,6 +1,8 @@
 # mini-os (AArch64)
 
-一个面向 ARM AArch64 的极简裸机操作系统工程。当前已完成第 0~7 阶段：搭建交叉编译工具链与最小工程骨架，将内核编译为可引导 ELF 镜像，在 QEMU `virt` 机器上启动，初始化 PL011 UART 并通过简易 `kprintf` 输出内核日志；配置 AArch64 异常向量表、GICv2 与 ARM Generic Timer，支持定时器中断与每秒 tick 计数；结合链接脚本内核边界实现基于位图的 4KiB 物理页分配器；定义线程控制块与独立内核栈，通过汇编级上下文切换实现内核线程，并由定时器中断驱动抢占式轮转调度；支持 GDB 远程调试与单步执行。第 6 阶段完成工程分层：`arch/aarch64`、`bsp/qemu_virt`、`kernel` 三层隔离，并通过 CMake 的 `-DARCH` / `-DBOARD` 选择目标架构与板级支持包。第 7 阶段完成任务状态机与阻塞延时：TCB 增加 `THREAD_BLOCKED`、`wake_tick` 和延时链表，`os_delay()/os_sleep()` 将当前线程挂起，tick 到期后重新放入 READY 并立即参与调度。
+一个面向 ARM AArch64 的极简裸机操作系统工程。当前已完成第 0~13 阶段：交叉编译与 QEMU `virt` 启动、PL011 UART 与 `kprintf`、GICv2/Generic Timer 中断、异常向量、位图 PMM、独立内核栈线程、抢占式优先级调度与阻塞延时、分层构建、信号量/互斥锁与优先级继承、UART RX 消息队列和交互 shell、栈 canary 诊断与可选 MMU 恒等映射、软件定时器/事件标志组/邮箱，以及多核 SMP 启动、IPI、每核状态和 IRQ-safe spinlock。
+
+第 13 阶段通过 PSCI `CPU_ON` 启动 QEMU 从核（最多 8 个逻辑 CPU，默认 QEMU `-smp 4`）；从核初始化每核 CPU-local、异常向量、可选 MMU 与 GICv2 banked SGI 后进入 WFE 空闲循环，由 SGI 派发共享 work 并完成 IPI ping/pong。启动 CPU 仍独占线程调度器，当前不支持线程迁移；`pmm_lock`、`timer_lock`、`sched_lock`、`console_lock` 保护多核共享路径。
 
 ## 1. 目标平台与约定
 
@@ -11,6 +13,8 @@
 | 宿主机 | Ubuntu 22.04 x86_64（已在真实环境验证） |
 | 交叉编译器 | `aarch64-linux-gnu-gcc` 11.4.0 |
 | 模拟器 | `qemu-system-aarch64` 6.2.0（`-machine virt,gic-version=2 -cpu cortex-a72`） |
+| SMP | 默认 `-smp 4`；`BOARD_QEMU_SMP` 可覆盖；`ARCH_MAX_CPUS=8`，PSCI `CPU_ON` 经 HVC 调用 |
+| MMU | 默认关闭；`-DMINI_OS_MMU_EXPERIMENT=ON` 启用 4 KiB 对齐静态 L1 恒等映射 |
 | 构建系统 | CMake 3.22.1 + Ninja 1.10.1 |
 | 调试器 | `gdb-multiarch` 12.1 |
 | 内核加载地址 | `0x40000000`（QEMU `virt` 内存起始地址） |
@@ -59,47 +63,53 @@ ninja --version
 
 ```
 .
-├── CMakeLists.txt                  # ARCH/BOARD 选择、构建、运行、调试目标
+├── CMakeLists.txt                  # ARCH/BOARD 选择、构建、QEMU SMP 运行、调试目标
 ├── cmake/aarch64-toolchain.cmake   # AArch64 交叉编译工具链配置
 ├── arch/aarch64/
-│   ├── arch.cmake                  # 架构源文件、头文件、编译选项、QEMU/GDB 程序
+│   ├── arch.cmake                  # 架构源文件、编译选项、QEMU/GDB 程序
 │   ├── boot.S                      # 启动汇编：屏蔽异常、设置 SP_EL1、清零 bss、跳转 kmain
-│   ├── vectors.S                   # 2KiB 对齐异常向量表、现场保存/恢复、IRQ 入口
+│   ├── smp_entry.S                 # 从核入口：设置从核栈并跳转 secondary_main
+│   ├── vectors.S                   # 2 KiB 对齐异常向量表、现场保存/恢复、IRQ 入口
 │   ├── context.S                   # 汇编级上下文切换：保存/恢复 x19~x30 与 SP
-│   ├── trap.c                      # VBAR_EL1 初始化、ESR/FAR 读取
+│   ├── cpu.c                       # TPIDR_EL1 CPU-local、每核状态定位
+│   ├── psci.c                      # PSCI CPU_ON（QEMU HVC 通道）与探测
+│   ├── irq.c                       # 每核 IRQ 嵌套计数与保存/恢复
+│   ├── mmu.c                       # 可选 L1 恒等映射及从核 MMU 使能
+│   ├── trap.c                      # VBAR_EL1 初始化、异常寄存器接口
 │   └── include/arch/
-│       ├── barrier.h               # DSB/ISB 内存屏障封装
-│       ├── cpu.h                   # WFI 等 CPU 操作封装
-│       ├── irq.h                   # 开关中断与 DAIF 保存/恢复封装
-│       ├── context.h               # context_switch/thread_trampoline 声明
-│       └── trap.h                  # struct trap_frame 与异常寄存器接口
+│       ├── atomic.h                # LDAR/STLR、LDXR/STXR 原子原语
+│       ├── barrier.h               # DSB/ISB/DMB 内存屏障封装
+│       ├── cpu.h                   # WFI/WFE/SEV 等 CPU 操作
+│       ├── irq.h                   # 开关中断与 DAIF 保存/恢复
+│       ├── spinlock.h              # IRQ-safe 自旋锁及 IRQ 变体
+│       ├── psci.h                  # PSCI CPU_ON 接口
+│       ├── secondary_defs.h        # 从核栈与入口定义
+│       ├── context.h / trap.h      # 上下文与 trap frame 声明
 ├── bsp/qemu_virt/
-│   ├── board.cmake                 # 板级源文件、链接脚本、QEMU machine/cpu/memory
-│   ├── board.c                     # 板级初始化：UART -> GIC -> Timer
-│   ├── uart.c                      # PL011 UART 初始化（115200 8N1）与轮询发送
-│   ├── gic.c                       # GICv2 初始化、使能/应答/EOI
-│   ├── timer.c                     # ARM Generic Timer（CNTP）100Hz 周期中断
-│   ├── linker.ld                   # QEMU virt 链接脚本（加载地址、段布局、64KiB 栈）
-│   └── include/bsp/
-│       ├── board.h                 # RAM/UART/GIC 基址与 board_init()
-│       ├── uart.h                  # UART 接口声明
-│       ├── gic.h                   # GIC 接口声明
-│       └── timer.h                 # 定时器接口声明
+│   ├── board.cmake                 # 板级源文件、链接脚本、QEMU machine/cpu/memory/SMP
+│   ├── board.c                     # 板级初始化：UART -> GIC -> Timer -> SMP
+│   ├── uart.c                      # PL011 UART 初始化（115200 8N1）、轮询 TX、RX IRQ
+│   ├── gic.c                       # GICv2 初始化、banked SGI、使能/应答/EOI
+│   ├── timer.c                     # ARM Generic Timer（CNTP）100 Hz 周期中断
+│   ├── linker.ld                   # QEMU virt 链接脚本（加载地址、段布局、64 KiB 栈）
+│   └── include/bsp/                # board/uart/gic/timer 头文件
 ├── kernel/
 │   ├── kernel.cmake                # 内核源文件与头文件目录
-│   ├── kernel.c                    # kmain、页分配自检、A 阻塞延时/B 运行演示
-│   ├── kprintf.c                   # kprintf / ksnprintf
-│   ├── pmm.c                       # 位图物理页分配器：alloc_page/free_page
-│   ├── thread.c                    # TCB、状态机、延时链表、创建/调度/tick/退出
+│   ├── kernel.c                    # kmain、各阶段自测、IPC/线程演示与 shell
+│   ├── kprintf.c                   # console_lock 保护的 kprintf / ksnprintf
+│   ├── pmm.c                       # pmm_lock 保护的位图页分配器
+│   ├── thread.c                    # TCB、Per-CPU 当前线程、优先级调度、延时/诊断
+│   ├── timer.c                     # 8 槽软件定时器、SOFTIRQ/THREAD 上下文
+│   ├── event.c                     # 32 位事件标志组与优先级唤醒
+│   ├── msgq.c                      # 固定槽位消息队列
+│   ├── mailbox.c                   # 单槽阻塞邮箱
+│   ├── sync.c                      # 信号量、互斥锁、优先级继承
+│   ├── smp.c                       # PSCI 从核启动、SGI work 派发、IPI、SMP 自测
 │   ├── trap.c                      # 统一 IRQ 分发、异常诊断与停机
-│   └── include/kernel/
-│       ├── kprintf.h               # 日志接口声明
-│       ├── pmm.h                   # 物理页分配器接口
-│       ├── thread.h                # 线程/调度器接口、os_delay/os_sleep
-│       └── trap.h                  # 通用 trap 接口
+│   └── include/kernel/             # kprintf/pmm/thread/timer/event/msgq/mailbox/sync/smp/trap
 └── scripts/
-    ├── debug.sh                    # 自动启动 QEMU(-s -S) 并调用 GDB
-    └── debug.gdb                   # GDB 初始化脚本：连接 :1234 并在 kmain 下断点
+    ├── debug.sh                    # 自动启动 SMP QEMU(-s -S) 并调用 GDB
+    └── debug.gdb                   # GDB 初始化脚本
 ```
 
 ### 3.1 分层约定
@@ -117,13 +127,19 @@ ninja --version
 # 1) 配置（默认 ARCH=aarch64, BOARD=qemu_virt）
 cmake -B build -G Ninja -DARCH=aarch64 -DBOARD=qemu_virt
 
-# 2) 编译
-cmake --build build
+# 2) 编译（默认 QEMU SMP=4）
+cmake --build build -j4
+
+# 3) 可选：启用 MMU 恒等映射实验并指定 QEMU vCPU 数
+cmake -S . -B build-mmu -G Ninja -DARCH=aarch64 -DBOARD=qemu_virt \
+    -DBOARD_QEMU_SMP=1 -DMINI_OS_MMU_EXPERIMENT=ON
+cmake --build build-mmu -j4
 ```
 
 > `CMakeLists.txt` 会根据 `ARCH` 自动加载 `arch/${ARCH}/arch.cmake` 与 `cmake/${ARCH}-toolchain.cmake`。
 > 根据 `BOARD` 自动加载 `bsp/${BOARD}/board.cmake`，并从中取得链接脚本和 QEMU 参数。
-> 两个变量都有默认值，只写 `cmake -B build -G Ninja` 也会选择 `aarch64/qemu_virt`。
+> `BOARD_QEMU_SMP` 默认由板级配置为 4，可通过 `-DBOARD_QEMU_SMP=1..8` 覆盖；`MINI_OS_MMU_EXPERIMENT` 默认 `OFF`。
+> 所有已提交的 Stage 13 验证覆盖：默认/MMU ON × `SMP=1/SMP=4` 四组配置。
 
 ### 编译产物
 
@@ -165,52 +181,40 @@ qemu-system-aarch64 \
     -machine virt,gic-version=2 \
     -cpu cortex-a72 \
     -m 128M \
+    -smp 4 \
     -nographic \
     -kernel build/kernel.elf
 ```
 
-### 预期输出
+### 预期输出（Stage 13，默认 4 核节选）
 
 ```
+[smp] online=4 mask=0xf max=8 psci_probe=4 ret=-2
+
 [mini-os] Hello OS!
-[mini-os] Stage 3: memory layout and bitmap page allocator.
-[pmm] RAM: 0x40000000 - 0x48000000 (128 MiB)
-[pmm] kernel image: 0x40000000 - 0x400249b0
-[pmm] page size: 4096 bytes, usable pages: 32512, free pages: 32475
-[pmm] free pages before alloc: 32475
-[pmm] alloc[0] = 0x40025000
-[pmm] alloc[1] = 0x40026000
-[pmm] alloc[2] = 0x40027000
-[pmm] alloc[3] = 0x40028000
-[pmm] wrote and verified 4 pages x 4096 bytes
-[pmm] freed all pages, free pages restored: 32475
-[pmm] realloc[0] = 0x40025000
-[pmm] realloc[1] = 0x40026000
-[pmm] realloc[2] = 0x40027000
-[pmm] realloc[3] = 0x40028000
+[mmu] identity-map experiment disabled: Normal=Attr0 WBWA inner-shareable, Device=Attr1 nGnRnE
+[pmm] kernel image: 0x40000000 - 0x4005ada0
+[pmm] page size: 4096 bytes, usable pages: 32512, free pages: 32421
 [pmm] allocator self-test PASSED
-[mini-os] Stage 2: exception vectors + GICv2 + generic timer (100 Hz).
-[mini-os] Stage 4: kernel threads with independent stacks.
-[mini-os] Stage 5: preemptive round-robin scheduler (25-tick timeslice).
-[mini-os] Stage 7: blocking delay with READY/RUNNING/BLOCKED states.
-[thread] A: stack 0x400048c0 - 0x400088c0, initial sp=0x40008860
-[thread] B: stack 0x40008900 - 0x4000c900, initial sp=0x4000c8a0
-[thread] scheduler ready: A id=1, B id=2, preemptive round-robin (25 ticks)
-[thread] starting preemptive threads (Ctrl-A X to quit)
-[delay] A requesting 100-tick sleep
-[delay] A woke at tick=100 (start=0, elapsed=100)
-[delay] A requesting 100-tick sleep
-[thread] B running (work=114485908, tick=100)
-[delay] A woke at tick=200 (start=100, elapsed=100)
-[delay] A requesting 100-tick sleep
-[thread] B running (work=228699279, tick=200)
-[delay] A woke at tick=300 (start=200, elapsed=100)
-[delay] A requesting 100-tick sleep
-[thread] B running (work=342886960, tick=300)
 ...
+[mini-os] Stage 12: software timers, event flags, and mailboxes.
+[mini-os] Stage 13: per-CPU state, spinlocks, PSCI CPU_ON, and SGIs (4 CPU online).
+...
+[stage12] soft timer/event flags/mailbox self-test PASSED
+[smp] IPI ping/pong self-test PASSED (online=4 sent=3 pong=3)
+[smp] spinlock IRQ-safe mutual-exclusion self-test PASSED (participants=4/4 errors=0 counter=192/192)
+[smp] concurrent PMM alloc/free self-test PASSED (participants=4/4 errors=0 free=32421/32421)
+[smp] per-CPU snapshot/MMU identity self-test PASSED (participants=4/4 seen=0xf mask=0xf snapshots=48 errors=0 mmu=0)
+[smp] timer start/stop lock and final fire self-test PASSED (participants=4/4 errors=0 early=0 fired=1 elapsed=3 callbacks=1)
+[stage13] SMP bring-up/IPI/locking self-test PASSED
+[stack] WARNING: yield check failed for selftest(id=3): canary=BAD sp_range=OK ... isolated as FAULTED
+[shell] Stage 13 shell ready (help, ps, diag, timers, ticks, smp)
+[shell] >
 ```
 
-定时器每 10ms 触发一次 IRQ，中断处理中重新装载定时器并累加 tick。第 5 阶段起，定时器 IRQ 在完成 EOI 后调用 `thread_tick()`：每 25 个 tick（250ms）将当前 RUNNING 线程置为 READY，并切换到下一个 READY 线程。第 7 阶段 A 线程改为阻塞延时演示：A 在 tick=0 调用 `os_delay(100)` 后进入 BLOCKED 并让出 CPU，B 持续运行并打印；tick=100 时 `thread_tick()` 唤醒 A，A 记录 `elapsed=100`，随后再次睡眠。`work` 的绝对值取决于宿主机速度，每次运行会不同。
+`psci_probe=4 ret=-2` 表示探测 ID 0~7 时成功启动 3 个从核、加上启动核共 4 个在线；对不存在的 CPU ID 调用 PSCI 返回 `-2`（INVALID_PARAMETERS）后停止探测。栈告警是 Stage 11 故意破坏 canary 的隔离自测预期输出。MMU ON 实验下镜像结束地址约为 `0x4005d0a0`、空闲页数为 `32418`、快照自测输出 `mmu=1`；单核 `-DBOARD_QEMU_SMP=1` 时 IPI/快照分别输出 `online=1 sent=0 pong=0` 与 `seen=0x1 mmu=... snapshots=12`。`work` 和具体 tick 值会随宿主机速度变化。
+
+定时器每 10ms 触发一次 IRQ；启动 CPU 在 EOI 后先处理到期软件定时器，再进行线程 canary/延时检查与调度。当前 shell 支持 `help`、`ps`、`diag`、`timers`、`ticks`、`smp`；`smp` 输出每核 ID、online mask、MMU 状态和 IPI/work 统计。
 
 ### 5.1 kprintf 格式支持
 
@@ -233,7 +237,7 @@ qemu-system-aarch64 \
 ### 5.3 物理内存布局与页分配器
 
 - RAM 范围固定为 `0x40000000 - 0x48000000`（QEMU `-m 128M`），页大小 4 KiB。
-- 内核镜像使用链接脚本导出的 `__kernel_start` / `__kernel_end` 标记；`__kernel_end` 包含 `.bss`、64 KiB 启动栈、线程栈和位图。
+- 内核镜像使用链接脚本导出的 `__kernel_start` / `__kernel_end` 标记；`__kernel_end` 包含 `.bss`、64 KiB 启动栈、7 个线程栈（7 × 16 KiB）、8 个从核启动栈（8 × 16 KiB，含启动核槽位）和位图。
 - 顶部 1 MiB 预留（`BOARD_RAM_RESERVED_TOP`），避免分配器覆盖 QEMU 固件/设备树区域。
 - 内核镜像与低地址区域在位图中标记为已占用；从 `__kernel_end` 向上按页对齐后开始分配。
 - 位图使用 512 个 `uint64_t`（4 KiB）表示 32768 个物理页，位于内核 `.bss`，本身不会被分配出去。
@@ -243,49 +247,49 @@ qemu-system-aarch64 \
 
 ### 5.4 内核线程与上下文切换
 
-- `struct thread` 是线程控制块（TCB），包含保存的栈指针、16 KiB 独立内核栈、名称、入口、线程 ID、状态、`wake_tick` 和延时链表指针；最多支持 `MAX_THREADS=4` 个线程。
-- `thread_create()` 在 TCB 栈顶构造初始上下文：`x19` 存放线程入口地址，`x30` 存放 `thread_trampoline`，其余被调用者保存寄存器清零，`sp` 指向上下文帧底部。
-- `context_switch(old_sp, new_sp)` 在 `arch/aarch64/context.S` 中实现：将 x19~x28、x29(fp)、x30(lr) 压入当前栈，把当前 SP 写入 `*old_sp`，切换到 `new_sp`，恢复寄存器后 `ret` 返回。
-- 新线程第一次被调度时从 `thread_trampoline` 开始，通过 `blr x19` 进入线程入口；进入入口前执行 `msr daifclr, #2`，确保线程首次从 IRQ 上下文启动时也会开启 IRQ、可被后续定时器抢占；若入口返回则调用 `thread_exit()`。
-- `thread_yield()` 保留为协作式让出接口：将当前线程置为 READY，选择下一个 READY 线程并切换；没有其他可运行线程时继续运行当前线程。
-- `os_delay(ticks)` 将当前 RUNNING 线程置为 BLOCKED，记录绝对唤醒节拍 `wake_tick = now + ticks`，插入按 `wake_tick` 升序的延时链表，然后切换到下一个 READY 线程；`os_sleep()` 是它的别名。
-- 线程入口运行在各自的栈上，定时器 IRQ 会使用当前线程的栈保存中断现场；A 通过 `os_delay()` 阻塞，B 持续忙循环并定期打印，以验证阻塞唤醒与抢占。
-- 线程打印时短暂执行 `arch_irq_disable()`/`arch_irq_enable()`，防止定时器在 `kprintf()` 输出中途切换线程导致行内容交错。
-- `thread_exit()` 将 TCB 标记为空闲，并切换到下一个可运行线程；若线程仍挂在延时链表上会先移除；若没有线程则进入 `wfi` 停机。
+- `MAX_THREADS=7`：1 个内建 idle + 最多 6 个内核线程；每个线程有 16 KiB 独立栈、2 字栈底 canary 与填充模式。TCB 保存栈指针、状态、32 级优先级、`wake_tick`、等待节点、运行/tick 计数和栈水位。
+- `context_switch` 保存 x19~x30 与 SP（96 B 帧）；新线程从 `thread_trampoline` 进入入口，清除 `PSTATE.I` 后运行，入口返回自动 `thread_exit()`。
+- 当前线程、`need_resched`、调度器 bootstrap SP 及 IRQ 嵌套计数均位于每核 `cpu_local`（`TPIDR_EL1`）；`sched_lock` 保护共享 TCB、就绪队列和延时链表，切换前释放，避免从核/中断持锁。
+- `thread_yield()` 将当前线程重新入队并切到最高优先级 READY 线程；`os_delay(ticks)`/`os_sleep()` 以绝对 `wake_tick` 阻塞当前线程，到期由 `thread_tick()` 唤醒。
+- 栈水位、SP 越界及 canary 在 tick、yield、reschedule 时校验；异常线程被标记 `FAULTED` 并隔离，不再入队。Stage 11 自测故意破坏 canary 以验证告警后 shell 仍可运行。
+- `thread_snapshot()` 在 `sched_lock` 下关本地 IRQ 复制统计，供 `ps`/`diag` 使用。
 
-### 5.5 抢占式轮转调度
+### 5.5 抢占式优先级调度
 
-- `kernel/include/kernel/thread.h` 中 `THREAD_TIMESLICE_TICKS=25`，对应 100Hz 定时器下的 250ms 时间片。
-- 定时器 IRQ 路径：`irq_entry` 保存现场 → `irq_dispatch()` → `timer_irq_handler()` 累加 tick → `gic_eoi()` → `thread_tick()`。
-- `thread_tick()` 每个 tick 先检查延时链表，唤醒所有 `wake_tick <= now` 的线程；只要本轮有线程到期，就立即触发切换。
-- 没有到期线程时，`thread_tick()` 每 25 个 tick 做一次 RR：将当前 RUNNING 线程改为 READY，按 TCB 顺序选择下一个 READY 线程，更新 `current`/`current_index`，然后调用 `context_switch()`。
-- 抢占发生在 IRQ 上下文中：被切出线程的栈上保留着 `irq_dispatch()` → `thread_tick()` → `context_switch()` 的调用链；恢复后继续返回 `irq_dispatch()`，最终恢复 trap frame 并 `eret` 回到被中断的线程代码。
-- 新线程首次被调度时可能在 IRQ 屏蔽状态下开始执行，因此 `thread_trampoline` 显式清 `PSTATE.I`，避免新线程永久关中断而无法被再次抢占。
-- 定时器中断先 EOI 再切换，防止旧中断的 active 状态跨线程保留；每个线程使用独立栈，中断现场和调度调用链互不覆盖。
+- 调度器支持 32 条环形就绪队列 + 32 位 bitmap；`ready_dequeue_highest()` 用 ctz O(1) 选择最高优先级，同优先级按 `THREAD_TIMESLICE_TICKS=25`（250 ms）轮转。
+- 定时器 IRQ 路径：`irq_entry` → `irq_dispatch()` → `timer_irq_handler()` 累加 tick → `gic_eoi()` → 到期软件定时器/softirq → `thread_tick()`。
+- `ready_enqueue()` 发现更高优先级线程时设置每核 `need_resched`；普通 tick 在下次调度点抢占，UART IRQ 等唤醒路径在 EOI 后可立即 `thread_irq_preempt()`。
+- 抢占时被切出线程的调用链保留在自己的栈上；定时器中断先 EOI 再切换，避免 active 状态跨线程。
+- 仅启动 CPU（CPU0）拥有可运行线程和调度器；Stage 13 从核不参与调度，也不做线程迁移。
 
-### 5.6 任务状态机与阻塞延时
+### 5.6 任务状态机、阻塞与 IPC
 
 状态转换：
 
 - `READY -> RUNNING`：调度器选中该线程。
-- `RUNNING -> READY`：时间片到期或被 `thread_yield()` 让出 CPU。
-- `RUNNING -> BLOCKED`：当前线程调用 `os_delay(ticks)`。
-- `BLOCKED -> READY`：`thread_tick()` 发现 `wake_tick <= timer_get_ticks()`。
-- `RUNNING -> UNUSED`：线程入口返回或显式退出。
+- `RUNNING -> READY`：时间片到期、优先级变化或被 `thread_yield()` 让出。
+- `RUNNING -> BLOCKED`：`os_delay()`、信号量/互斥锁/消息队列/邮箱/事件等待或阻塞收发。
+- `BLOCKED -> READY`：延时到期、IPC 条件满足或超时；等待者按优先级唤醒。
+- `RUNNING -> UNUSED`：线程退出；校验失败则进入 `FAULTED` 并被隔离。
 
-实现要点：
+Stage 8~12 机制：
 
-- `wake_tick` 使用绝对 tick 值，延时链表按 `wake_tick` 升序插入；最大 4 个 TCB 时插入/扫描开销都很小。
-- `os_delay()` 使用 `arch_irq_save()` 保存并关闭 IRQ，保证“状态改为 BLOCKED、插入链表、选择下一个线程、切换上下文”这一组操作不会被 tick 中断打断。
-- 线程被唤醒并重新调度后，`os_delay()` 通过 `arch_irq_restore()` 恢复进入延时前的 DAIF 状态。
-- `thread_tick()` 在每个 tick 都检查到期项；到期线程不必等到 25-tick 时间片边界即可被调度，满足 100 tick 延时后立即恢复。
-- 当前实现要求调用 `os_delay()` 时存在另一个 READY 线程；若没有可切换线程，函数会直接返回，避免单线程环境下无上下文可切换而死锁。
+- **同步**：计数/二值信号量、互斥锁、基本优先级继承；等待者阻塞而非忙等，`sem_post_from_isr()` 只唤醒不切换。
+- **消息队列**：调用者提供固定槽位环形缓冲区，支持非阻塞、有限 tick 超时和永久等待；UART0 RX 中断写入 64 字节消息队列，交互 shell 解析 `help/ps/diag/timers/ticks/smp`。
+- **事件标志组**：32 位 sticky flags，支持 any/all、超时与可选 clear-on-exit，按优先级唤醒所有满足条件的等待者。
+- **单槽邮箱**：调用者提供槽位，支持定长数据/指针、超时、ISR 版本；阻塞 `send/recv` 由优先级等待队列管理。
+- **软件定时器**：8 槽 deadline 升序链表（同 deadline FIFO）；period=0 单次、周期从当前 tick 重装且不补发。SOFTIRQ 回调在 timer IRQ EOI 后、`thread_tick()` 前关 IRQ 执行；THREAD 回调进入 16 项 job 环，由 timer service 线程执行。start/stop 通过 generation 丢弃陈旧 job，并统计 dropped/stale。
+- 这些同步/IPC 接口主要面向启动 CPU 上的线程；从核共享 work 函数不得调用阻塞 IPC。
 
-验收观察：
+### 5.7 Stage 13 SMP 架构
 
-- A 在 tick=0 进入 BLOCKED，B 在 tick=100、200、300、400 持续打印。
-- A 分别在 tick=100、200、300、400 被唤醒，日志中的 `elapsed=100` 表示请求的 100 个 tick 已到点。
-- GDB 在 `wake_expired(now=100)` 处可观察 A 的状态为 `THREAD_BLOCKED=3`、`wake_tick=100`，随后 A 变为 READY 并被调度。
+- **CPU 上线**：`ARCH_MAX_CPUS=8`。QEMU `virt` DTB 声明 `psci.method="hvc"`，`arch/aarch64/psci.c` 使用 `hvc #0` 调用 PSCI `CPU_ON`（若误用 SMC 会在 QEMU 触发同步异常）。从核入口在 `smp_entry.S`，初始化 `TPIDR_EL1` CPU-local、`VBAR_EL1`、可选 MMU 恒等映射、GICv2 banked SGI 后置位 online mask，进入 WFE 空闲循环。
+- **SGI/IPI 与 SPI 路由**：GICv2 SGI 通过 `gic_send_sgi()` 发送；SGI 2（`SMP_SGI_WORK`）派发 `smp_parallel_run()` 工作并等待 done mask，SGI 0/1 验证 ping/pong；`kernel/trap.c` 将 SGI 分派到 `smp_ipi_handler()`。`smp_parallel_run()` 期间启动 CPU 关本地 IRQ 并等待所有目标完成，工作函数须短小、不得阻塞。UART0 SPI（INTID 33）在 `gic_init()` 中通过 `GICD_ITARGETSR[33] = 0x01` 固定路由到启动 CPU0，避免多核下 SPI 目标位图未定义导致交互 shell 收不到输入。
+- **每核与并发保护**：`arch/aarch64/cpu.c` 提供 CPU-local 访问；`arch/aarch64/include/arch/atomic.h` 提供 LDAR/STLR 与 LDXR/STXR 原子原语；自旋锁用 acquire/release 及 WFE/SEV 退避，并提供 IRQ-safe `spin_lock_irqsave()`/`spin_unlock_irqrestore()`。`sched_lock`、`pmm_lock`、`timer_lock`、`console_lock` 保护多核共享路径。
+- **MMU**：默认关闭；`-DMINI_OS_MMU_EXPERIMENT=ON` 安装静态 4 KiB 对齐 L1 恒等映射，从核通过 `arch_mmu_init_secondary()` 启用同一映射；MMU 状态同时反映在各核 CPU-local 的 `cpu_local.mmu_enabled`。
+- **自检失败判定**：日志出现 `UNEXPECTED EXCEPTION`、`[smp] ... errors=...` 或缺失 `[stage13] SMP bring-up/IPI/locking self-test PASSED` 即视为失败。
+- **验收观察**：4 核默认运行应看到 `[smp] online=4 mask=0xf max=8 psci_probe=4 ret=-2`；IPI `sent=3 pong=3`；spinlock 互斥计数 `192/192`；并发 PMM 释放后 `32421/32421`；快照 `seen=0xf ... mmu=0`；定时器最终 `fired=1`。MMU ON + 4 核对应 `mmu=1`、空闲 `32418`、镜像结束约 `0x4005d0a0`。
+
 
 ## 6. GDB 调试
 
@@ -310,6 +314,7 @@ qemu-system-aarch64 \
     -machine virt,gic-version=2 \
     -cpu cortex-a72 \
     -m 128M \
+    -smp 4 \
     -nographic \
     -kernel build/kernel.elf \
     -s -S
@@ -372,3 +377,5 @@ QEMU 会停在复位入口等待 `gdb-multiarch` 连接 `localhost:1234`。
 - **出现 `UNEXPECTED EXCEPTION`**：日志会打印 vector 编号、`ESR_EL1`、`ELR_EL1`、`FAR_EL1`、`SPSR_EL1` 以及 x0~x3，可结合 `aarch64-linux-gnu-objdump -d build/kernel.elf` 定位 faulting 指令。
 - **`alloc_page()` 返回 `NULL`**：说明可用页已耗尽；检查 `pmm_free_pages()` 输出以及是否存在未释放的页。
 - **修改了 QEMU 内存大小**：`bsp/qemu_virt/include/bsp/board.h` 中的 `BOARD_RAM_SIZE` 必须与 `bsp/qemu_virt/board.cmake` 的 `BOARD_QEMU_MEMORY` / QEMU `-m` 参数一致（当前固定 128 MiB），否则位图覆盖范围与实际 RAM 不符。
+- **SMP 启动卡住或 PSCI 同步异常**：确认 QEMU `virt` DTB 的 PSCI method 为 `hvc`；当前 `arch/aarch64/psci.c` 使用 `hvc #0`，不要改回 `smc`。同时检查 `-smp` 与 `BOARD_QEMU_SMP` 一致、从核栈段与 online mask 初始化正常。
+- **SMP 自测报 `errors` 或 IPI 计数不符**：检查 GICv2 SGI 在每核的 banked 初始化、从核 IRQ 是否开启、SGI ID 与 `SMP_SGI_WORK/SMP_SGI_PING/SMP_SGI_PONG` 是否一致，以及 `-DBOARD_QEMU_SMP` 是否与期望参与核数一致。

@@ -2,7 +2,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "arch/cpu.h"
 #include "arch/irq.h"
+#include "arch/spinlock.h"
 #include "bsp/timer.h"
 #include "kernel/kprintf.h"
 #include "kernel/sync.h"
@@ -51,13 +53,27 @@ static uint32_t job_head;
 static uint32_t job_tail;
 static uint32_t job_count;
 static struct semaphore service_sem;
-static volatile uint8_t active_callback_context = SOFT_TIMER_CTX_NONE;
+static struct spinlock timer_lock = SPINLOCK_INITIALIZER;
 static int service_thread_id = SOFT_TIMER_ID_INVALID;
 static bool initialized;
 static uint64_t expired_total;
 static uint64_t callback_total;
 static uint64_t dropped_jobs;
 static uint64_t stale_jobs;
+
+static uint8_t timer_context_get(void)
+{
+    struct cpu_local *cpu = arch_cpu_local();
+    return cpu != NULL ? (uint8_t)cpu->timer_context : (uint8_t)SOFT_TIMER_CTX_NONE;
+}
+
+static void timer_context_set(uint8_t context)
+{
+    struct cpu_local *cpu = arch_cpu_local();
+    if (cpu != NULL) {
+        cpu->timer_context = (uint32_t)context;
+    }
+}
 
 static struct soft_timer *timer_find_locked(int id)
 {
@@ -137,29 +153,30 @@ static void soft_timer_service_thread(void)
         for (;;) {
             struct soft_timer_job job;
             uint8_t previous_context;
-            irq_state_t state = irq_save();
+            irq_state_t state = spin_lock_irqsave(&timer_lock);
 
             if (!job_pop_locked(&job)) {
-                irq_restore(state);
+                spin_unlock_irqrestore(&timer_lock, state);
                 break;
             }
             if (!job_generation_valid_locked(job.timer_id, job.generation)) {
                 stale_jobs++;
-                irq_restore(state);
+                spin_unlock_irqrestore(&timer_lock, state);
                 continue;
             }
 
             callback_total++;
-            previous_context = active_callback_context;
-            active_callback_context = (uint8_t)SOFT_TIMER_CTX_THREAD;
-            irq_restore(state);
+            previous_context = timer_context_get();
+            timer_context_set((uint8_t)SOFT_TIMER_CTX_THREAD);
+            spin_unlock_irqrestore(&timer_lock, state);
 
-            /* 服务线程上下文：允许回调阻塞；generation 检查避免执行已停止定时器。 */
+            /* 服务线程上下文：允许回调阻塞；generation 检查避免执行已停止定时器。
+             * Service-thread context allows blocking; generation check discards stopped timers. */
             job.callback(job.arg);
 
-            state = irq_save();
-            active_callback_context = previous_context;
-            irq_restore(state);
+            state = spin_lock_irqsave(&timer_lock);
+            timer_context_set(previous_context);
+            spin_unlock_irqrestore(&timer_lock, state);
         }
     }
 }
@@ -169,6 +186,8 @@ int soft_timer_init(uint8_t service_priority)
     if (initialized || service_priority >= THREAD_PRIORITY_LEVELS) {
         return SOFT_TIMER_ID_INVALID;
     }
+
+    spin_lock_init(&timer_lock);
 
     for (uint32_t i = 0; i < MAX_SOFT_TIMERS; i++) {
         timers[i].used = false;
@@ -196,7 +215,7 @@ int soft_timer_init(uint8_t service_priority)
     job_head = 0;
     job_tail = 0;
     job_count = 0;
-    active_callback_context = SOFT_TIMER_CTX_NONE;
+    timer_context_set((uint8_t)SOFT_TIMER_CTX_NONE);
     expired_total = 0;
     callback_total = 0;
     dropped_jobs = 0;
@@ -220,7 +239,7 @@ int soft_timer_create(const char *name, soft_timer_cb_t callback, void *arg,
         return SOFT_TIMER_ID_INVALID;
     }
 
-    irq_state_t state = irq_save();
+    irq_state_t state = spin_lock_irqsave(&timer_lock);
     struct soft_timer *t = NULL;
     for (uint32_t i = 0; i < MAX_SOFT_TIMERS; i++) {
         if (!timers[i].used) {
@@ -229,7 +248,7 @@ int soft_timer_create(const char *name, soft_timer_cb_t callback, void *arg,
         }
     }
     if (t == NULL) {
-        irq_restore(state);
+        spin_unlock_irqrestore(&timer_lock, state);
         return SOFT_TIMER_ID_INVALID;
     }
 
@@ -246,7 +265,7 @@ int soft_timer_create(const char *name, soft_timer_cb_t callback, void *arg,
     t->expired_count = 0;
     t->next = NULL;
     int id = (int)t->id;
-    irq_restore(state);
+    spin_unlock_irqrestore(&timer_lock, state);
     return id;
 }
 
@@ -256,10 +275,10 @@ bool soft_timer_start(int id, uint32_t delay_ticks, uint32_t period_ticks)
         return false;
     }
 
-    irq_state_t state = irq_save();
+    irq_state_t state = spin_lock_irqsave(&timer_lock);
     struct soft_timer *t = timer_find_locked(id);
     if (t == NULL) {
-        irq_restore(state);
+        spin_unlock_irqrestore(&timer_lock, state);
         return false;
     }
 
@@ -272,7 +291,7 @@ bool soft_timer_start(int id, uint32_t delay_ticks, uint32_t period_ticks)
     t->period_ticks = period_ticks;
     t->active = true;
     active_insert_locked(t);
-    irq_restore(state);
+    spin_unlock_irqrestore(&timer_lock, state);
     return true;
 }
 
@@ -282,10 +301,10 @@ bool soft_timer_stop(int id)
         return false;
     }
 
-    irq_state_t state = irq_save();
+    irq_state_t state = spin_lock_irqsave(&timer_lock);
     struct soft_timer *t = timer_find_locked(id);
     if (t == NULL) {
-        irq_restore(state);
+        spin_unlock_irqrestore(&timer_lock, state);
         return false;
     }
 
@@ -294,7 +313,7 @@ bool soft_timer_stop(int id)
         t->active = false;
     }
     t->generation++;
-    irq_restore(state);
+    spin_unlock_irqrestore(&timer_lock, state);
     return true;
 }
 
@@ -304,10 +323,10 @@ bool soft_timer_set_period(int id, uint32_t period_ticks)
         return false;
     }
 
-    irq_state_t state = irq_save();
+    irq_state_t state = spin_lock_irqsave(&timer_lock);
     struct soft_timer *t = timer_find_locked(id);
     if (t == NULL) {
-        irq_restore(state);
+        spin_unlock_irqrestore(&timer_lock, state);
         return false;
     }
 
@@ -317,7 +336,7 @@ bool soft_timer_set_period(int id, uint32_t period_ticks)
         t->deadline = timer_get_ticks() + period_ticks;
         active_insert_locked(t);
     }
-    irq_restore(state);
+    spin_unlock_irqrestore(&timer_lock, state);
     return true;
 }
 
@@ -328,11 +347,17 @@ void soft_timer_tick(uint64_t now)
     }
 
     for (;;) {
+        bool post_job = false;
+        bool invoke_softirq = false;
+        soft_timer_cb_t callback = NULL;
+        void *arg = NULL;
+        uint8_t previous_context = (uint8_t)SOFT_TIMER_CTX_NONE;
         irq_state_t state = irq_save();
+        spin_lock(&timer_lock);
         struct soft_timer *t = active_head;
 
         if (t == NULL || t->deadline > now) {
-            irq_restore(state);
+            spin_unlock_irqrestore(&timer_lock, state);
             return;
         }
 
@@ -342,8 +367,8 @@ void soft_timer_tick(uint64_t now)
         t->expired_count++;
         expired_total++;
 
-        soft_timer_cb_t callback = t->callback;
-        void *arg = t->arg;
+        callback = t->callback;
+        arg = t->arg;
         enum soft_timer_context context = t->context;
 
         if (t->period_ticks > 0) {
@@ -355,17 +380,25 @@ void soft_timer_tick(uint64_t now)
 
         if (context == SOFT_TIMER_CTX_THREAD) {
             if (job_push_locked((int)t->id, t->generation, callback, arg)) {
-                sem_post_from_isr(&service_sem);
+                post_job = true;
             } else {
                 dropped_jobs++;
             }
         } else {
-            uint8_t previous_context = active_callback_context;
-            active_callback_context = (uint8_t)SOFT_TIMER_CTX_SOFTIRQ;
             callback_total++;
+            previous_context = timer_context_get();
+            timer_context_set((uint8_t)SOFT_TIMER_CTX_SOFTIRQ);
+            invoke_softirq = true;
+        }
+        spin_unlock(&timer_lock);
+
+        if (post_job) {
+            sem_post_from_isr(&service_sem);
+        }
+        if (invoke_softirq && callback != NULL) {
             /* 此时仍处于 IRQ 上下文且 IRQ 关闭。 / Still in IRQ context with IRQs masked. */
             callback(arg);
-            active_callback_context = previous_context;
+            timer_context_set(previous_context);
         }
         irq_restore(state);
     }
@@ -373,7 +406,7 @@ void soft_timer_tick(uint64_t now)
 
 enum soft_timer_context soft_timer_callback_context(void)
 {
-    uint8_t context = active_callback_context;
+    uint8_t context = timer_context_get();
     if (context == (uint8_t)SOFT_TIMER_CTX_SOFTIRQ ||
         context == (uint8_t)SOFT_TIMER_CTX_THREAD) {
         return (enum soft_timer_context)context;
@@ -398,7 +431,7 @@ void soft_timer_diag_print(void)
     uint64_t dropped;
     uint64_t stale;
 
-    irq_state_t state = irq_save();
+    irq_state_t state = spin_lock_irqsave(&timer_lock);
     for (uint32_t i = 0; i < MAX_SOFT_TIMERS; i++) {
         if (!timers[i].used) {
             continue;
@@ -421,7 +454,7 @@ void soft_timer_diag_print(void)
     callbacks = callback_total;
     dropped = dropped_jobs;
     stale = stale_jobs;
-    irq_restore(state);
+    spin_unlock_irqrestore(&timer_lock, state);
 
     kprintf("[timer] service_id=%d used=%u active=%u expired=%llu callbacks=%llu dropped_jobs=%llu stale_jobs=%llu pending_jobs=%u\n",
             service_id, (unsigned)used, (unsigned)active,
